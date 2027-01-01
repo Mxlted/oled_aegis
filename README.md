@@ -48,6 +48,7 @@ For convenient access, you can place it in any folder and create a shortcut, or 
 * **Minimal Resource Usage**: Written in pure C with no external dependencies
 * **Simple Configuration**: Edit a plain text INI file or use the system tray menu
 * **System Tray Integration**: Taskbar icon for easy control
+* **Turn Off Displays**: Power off the displays from the tray menu, so OLED panels can run their standby maintenance instead of showing a black image
 * **Startup Support**: Automatically run when Windows starts
 * **Settings Themes**: Light, dark, and pure-black OLED themes for the settings window
 
@@ -75,6 +76,7 @@ Configuration is stored in `%APPDATA%\OLED_Aegis\oled_aegis.ini`. This file is c
 ### System Tray
 
 * **Right-click** the tray icon to access:
+  * Turn Off Displays (powers off all displays after about a second, like the Windows "Turn off display" power setting; any keyboard or mouse input wakes them)
   * Settings (shows config file location)
   * Enable/Disable Startup
   * Exit

@@ -36,6 +36,7 @@ const IID IID_IAudioMeterInformation = {
 #define WM_TRAYICON (WM_USER + 1)
 #define TIMER_IDLE_CHECK 1
 #define TIMER_TRAY_ACTIVATION_SETTLE 2
+#define TIMER_DISPLAY_OFF 3
 #define DEFAULT_IDLE_TIMEOUT 300
 #define MAX_LOG_SIZE_BYTES (1 * 1024 * 1024)  // 1 MB log file size limit
 #define MANUAL_ACTIVATION_COOLDOWN_MS 2500
@@ -63,6 +64,7 @@ const IID IID_IAudioMeterInformation = {
 // Tray context menu command IDs
 #define IDM_SETTINGS            1
 #define IDM_EXIT                2
+#define IDM_DISPLAY_OFF         3
 
 // Timing constants
 #define INPUT_IGNORE_DELAY_MS       500     // Delay after screen saver window creation to ignore input
@@ -77,6 +79,7 @@ const IID IID_IAudioMeterInformation = {
 #define AUDIO_ACTIVE_PEAK_THRESHOLD 0.0001f // Ignore paused/silent sessions that remain "active"
 #define TOPMOST_REFRESH_INTERVAL_MS 5000    // Reassert topmost occasionally, not every timer tick
 #define TRAY_ACTIVATION_SETTLE_MS   150     // Let Explorer finish a tray click before reasserting topmost
+#define DISPLAY_OFF_DELAY_MS        1000    // Let the menu click finish so its own input does not wake the displays
 #define CURSOR_COUNTER_MAX_ATTEMPTS 16      // Safety bound when normalizing ShowCursor's counter
 
 // Check interval bounds (milliseconds)
@@ -194,6 +197,8 @@ typedef struct {
     int trayIconActive;
     DWORD manualActivationTime;
     int isManualActivation;
+    int displaysOff;
+    HPOWERNOTIFY hDisplayStateNotify;
 } AppState;
 
 static AppState g_app;
@@ -1833,6 +1838,14 @@ void FinishScreenSaverActivation(const char* reason) {
     HideCursorForScreenSaver(reason ? reason : "screen saver activation");
 }
 
+// Power off all displays the same way the Windows "Turn off display" idle timeout does.
+// Any keyboard/mouse input wakes them again. Sent through our own window rather than
+// HWND_BROADCAST so a hung application cannot block the request.
+void TurnOffDisplays() {
+    LogMessage("Turning off displays");
+    DefWindowProcW(g_app.hWnd, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+}
+
 void OpenConfigFileLocation() {
     char appDataPath[MAX_PATH];
     char configPath[MAX_PATH];
@@ -2397,6 +2410,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             SetTimer(hWnd, TIMER_IDLE_CHECK, g_app.config.checkInterval, NULL);
 
+            g_app.hDisplayStateNotify = RegisterPowerSettingNotification(hWnd, &GUID_SESSION_DISPLAY_STATUS,
+                                                                         DEVICE_NOTIFY_WINDOW_HANDLE);
+            if (!g_app.hDisplayStateNotify) {
+                LogMessage("RegisterPowerSettingNotification failed: %lu", GetLastError());
+            }
+
             break;
 
         case WM_TIMER:
@@ -2406,7 +2425,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 if (g_app.screenSaverActive) {
                     FinishScreenSaverActivation("manual tray activation settled");
                 }
+            } else if (wParam == TIMER_DISPLAY_OFF) {
+                KillTimer(hWnd, TIMER_DISPLAY_OFF);
+                TurnOffDisplays();
             } else if (wParam == TIMER_IDLE_CHECK) {
+                // Nothing to protect while the displays are off, and activating the screen saver
+                // may send Escape to close shell overlays, which would wake them.
+                if (g_app.displaysOff) {
+                    break;
+                }
+
                 // Skip all processing if no monitors have screen saver enabled
                 if (!IsAnyMonitorEnabled()) {
                     break;
@@ -2568,6 +2596,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
             break;
 
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_POWERSETTINGCHANGE && lParam) {
+                POWERBROADCAST_SETTING* setting = (POWERBROADCAST_SETTING*)lParam;
+                if (IsEqualGUID(&setting->PowerSetting, &GUID_SESSION_DISPLAY_STATUS) &&
+                    setting->DataLength >= sizeof(DWORD)) {
+                    DWORD displayState = *(DWORD*)setting->Data;
+                    g_app.displaysOff = (displayState == PowerMonitorOff);
+                    LogMessage("Display power state changed: %lu (0=off, 1=on, 2=dimmed)", displayState);
+                }
+            }
+            return TRUE;
+
         case WM_DISPLAYCHANGE:
             LogMessage("Display configuration changed - re-enumerating monitors");
 
@@ -2621,6 +2661,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 EnsureCursorVisible("tray menu opened");
 
                 HMENU hMenu = CreatePopupMenu();
+                AppendMenuA(hMenu, MF_STRING, IDM_DISPLAY_OFF, "Turn Off Displays");
+                AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuA(hMenu, MF_STRING, IDM_SETTINGS, "Settings...");
                 AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuA(hMenu, MF_STRING, IDM_EXIT, "Exit");
@@ -2654,6 +2696,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+                case IDM_DISPLAY_OFF:
+                    LogMessage("User: Selected 'Turn Off Displays' from tray menu");
+                    SetTimer(hWnd, TIMER_DISPLAY_OFF, DISPLAY_OFF_DELAY_MS, NULL);
+                    break;
                 case IDM_SETTINGS:
                     LogMessage("User: Selected 'Settings' from tray menu");
                     ShowSettingsDialog();
@@ -2669,6 +2715,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             LogMessage("Application shutting down");
+
+            if (g_app.hDisplayStateNotify) {
+                UnregisterPowerSettingNotification(g_app.hDisplayStateNotify);
+                g_app.hDisplayStateNotify = NULL;
+            }
 
             EnsureCursorVisible("shutdown");
 
