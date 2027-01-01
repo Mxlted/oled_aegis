@@ -31,7 +31,7 @@ OLED Aegis solves these problems by implementing a screen saver app in the
 simplest way possible: draw a black fullscreen window after a period of user
 inactivity on the specified monitors.
 
-> **Note**: It should work just fine on Windows 10, but Windows 11 is the primary tested target.
+> **Note**: It should work just fine on Windows 10 (version 1607 or later), but Windows 11 is the primary tested target.
 
 ## Download & Installation
 
@@ -48,9 +48,10 @@ For convenient access, you can place it in any folder and create a shortcut, or 
 * **Minimal Resource Usage**: Written in pure C with no external dependencies
 * **Simple Configuration**: Edit a plain text INI file or use the system tray menu
 * **System Tray Integration**: Taskbar icon for easy control
-* **Turn Off Displays**: Power off the displays from the tray menu, so OLED panels can run their standby maintenance instead of showing a black image
+* **Turn off displays**: Power off the displays from the tray menu, so OLED panels can run their standby maintenance instead of showing a black image. Optionally do this on idle too, in place of the black screen saver
 * **Startup Support**: Automatically run when Windows starts
-* **Settings Themes**: Light, dark, and pure-black OLED themes for the settings window
+* **Themes**: Light, dark, and pure-black OLED themes for the settings window. The tray menu follows along (light or dark)
+* **Accessible Settings**: Full keyboard navigation, screen reader names, Windows contrast themes, and sharp text at any display scale
 
 ## Configuration
 
@@ -68,7 +69,8 @@ Configuration is stored in `%APPDATA%\OLED_Aegis\oled_aegis.ini`. This file is c
 * **startupEnabled**: Set to `1` to run at Windows startup, `0` to disable (default: 0)
 * **debugMode**: Set to `1` to enable debug logging to `%APPDATA%\OLED_Aegis\oled_aegis_debug.log`, `0` to disable (default: 0). **Note:** only for troubleshooting issues.
 * **perMonitorInputDetection**: Set to `1` to track input separately for each monitor (default: 0). When enabled, each monitor has its own idle timer based on mouse cursor position and focused window location. This allows the screen saver to activate on unused monitors while you continue working on others.
-* **uiTheme**: Settings window theme. `0` = Light, `1` = Dark, `2` = OLED pure black (default: 0)
+* **turnOffDisplaysWhenIdle**: Set to `1` to power off the displays after `idleTimeout`, like the Windows "Turn off display" setting, instead of showing the black screen saver (default: 0). See [Turn Off Displays Mode](#turn-off-displays-mode-turnoffdisplayswhenidle1).
+* **uiTheme**: Theme for the settings window and tray menu. `0` = Light, `1` = Dark, `2` = OLED pure black (default: 0)
 * **monitorEnabled_\<device\>**: Set to `1` to enable screen saver on the specified monitor, `0` to disable (default: 1 for all).
 
 ## Usage
@@ -76,9 +78,8 @@ Configuration is stored in `%APPDATA%\OLED_Aegis\oled_aegis.ini`. This file is c
 ### System Tray
 
 * **Right-click** the tray icon to access:
-  * Turn Off Displays (powers off all displays after about a second, like the Windows "Turn off display" power setting; any keyboard or mouse input wakes them)
-  * Settings (shows config file location)
-  * Enable/Disable Startup
+  * Turn off displays (powers off all displays after about a second, like the Windows "Turn off display" power setting; any keyboard or mouse input wakes them)
+  * Settings
   * Exit
 
 * **Left-click** to toggle screen saver manually
@@ -106,6 +107,14 @@ This allows you to:
 - Have different monitors timeout independently based on where you're actively working
 - Keep your OLED monitor protected while watching content on a secondary display
 
+#### Turn Off Displays Mode (`turnOffDisplaysWhenIdle=1`)
+After `idleTimeout` seconds without input, all displays are powered off instead of being covered by a black window. Any keyboard or mouse input wakes them.
+
+- Windows can only power off all displays together, so this ignores the per-monitor settings, and media playing on any monitor keeps all of them on (if `mediaDetectionEnabled=1`).
+- The countdown starts over after media stops, or if something other than input wakes the displays.
+- Left-clicking the tray icon still shows the black screen saver on the enabled monitors.
+- On PCs that use Modern Standby (mostly laptops), turning off the displays may also put the PC to sleep.
+
 ## Building
 
 Requires Visual Studio (2015 or later) with the C++ build tools installed.
@@ -127,7 +136,7 @@ build.bat
 
 ### Manual Build
 ```batch
-cl.exe src\oled_aegis.c /Fe:oled_aegis.exe /O2 /MD /link user32.lib shell32.lib ole32.lib uuid.lib gdi32.lib advapi32.lib comctl32.lib powrprof.lib psapi.lib dwmapi.lib
+cl.exe src\oled_aegis.c src\ui.c /Fe:oled_aegis.exe /O2 /MD /link user32.lib shell32.lib ole32.lib uuid.lib gdi32.lib advapi32.lib comctl32.lib powrprof.lib psapi.lib dwmapi.lib
 ```
 
 See [BUILD.md](BUILD.md) for more information.

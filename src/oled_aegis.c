@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <commctrl.h>
@@ -13,11 +14,16 @@
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <endpointvolume.h>
+#include "ui.h"
 #include "version.h"
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "dwmapi.lib")
+
+// Load version 6 of the common controls: modern control behavior and NM_CUSTOMDRAW for buttons.
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' " \
+    "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 const IID IID_IMMDeviceEnumerator = {
     0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}
@@ -58,7 +64,8 @@ const IID IID_IAudioMeterInformation = {
 #define IDC_PERMONITOR_CHECK    1009
 #define IDC_PIXELSHIFT_EDIT     1010
 #define IDC_TWITCH_MEDIA_CHECK  1011
-#define IDC_THEME_COMBO         1012
+#define IDC_THEME_BASE          1012  // Theme options: IDC_THEME_BASE + UI_THEME_*
+#define IDC_DISPLAY_OFF_CHECK   1015
 #define IDC_MONITOR_BASE        2000  // Monitor checkboxes: IDC_MONITOR_BASE + index
 
 // Tray context menu command IDs
@@ -94,16 +101,21 @@ const IID IID_IAudioMeterInformation = {
 #define MIN_PIXEL_SHIFT_COMPENSATION    0
 #define MAX_PIXEL_SHIFT_COMPENSATION    1024
 
-// Settings UI themes
-#define UI_THEME_LIGHT  0
-#define UI_THEME_DARK   1
-#define UI_THEME_OLED   2
-#define UI_THEME_MAX    UI_THEME_OLED
-
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
-#define DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY 19
+// Settings window layout (pixels at 96 DPI)
+#define SETTINGS_WIDTH          520     // Client width without a scroll bar
+#define SETTINGS_MARGIN         24
+#define SETTINGS_ROW_PADDING    12      // Space between a row's edge and its content
+#define SETTINGS_ROW_GAP        4       // Space around each row inside its card
+#define SETTINGS_NUMBER_WIDTH   124
+#define SETTINGS_EDIT_WIDTH     46
+#define SETTINGS_THEME_WIDTH    192
+#define SETTINGS_FOOTER_HEIGHT  64
+#define SETTINGS_SCROLL_LINE    48
+#define SETTINGS_TEXT_MAX       160
+#define MAX_SETTINGS_ROWS       (MAX_MONITOR_COUNT + 10)
+#define MAX_SETTINGS_CARDS      4
+#define SETTINGS_DIALOG_CLASS   L"OLEDAegisSettings"
+#define SETTINGS_PANEL_CLASS    L"OLEDAegisSettingsPanel"
 
 // Device name prefix for display devices (e.g., "\\.\DISPLAY1")
 #define DEVICE_NAME_PREFIX      "\\\\.\\"
@@ -115,7 +127,6 @@ static char g_appDataPath[MAX_PATH];
 static int g_appDataPathInitialized = 0;
 
 void ApplySettings(HWND hWnd);
-LRESULT CALLBACK SettingsDialogProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
 void ShowScreenSaver(int isManual);
 void ShowScreenSaverOnMonitor(int monitorIndex, int isManual);
 void HideScreenSaver();
@@ -171,20 +182,63 @@ typedef struct {
     int perMonitorInputDetection;
     int pixelShiftCompensation;
     int allowScreenSaverDuringTwitchMedia;
+    int turnOffDisplaysWhenIdle;    // Power off all displays on idle instead of showing the screen saver
     int uiTheme;
 } Config;
 
+typedef enum {
+    ROW_TOGGLE,
+    ROW_NUMBER,
+    ROW_THEME
+} SettingsRowKind;
+
 typedef struct {
-    COLORREF background;
-    COLORREF controlBackground;
-    COLORREF text;
-    COLORREF disabledText;
-    COLORREF buttonBackground;
-    COLORREF buttonHot;
-    COLORREF buttonPressed;
-    COLORREF border;
-    COLORREF focus;
-} SettingsThemeColors;
+    SettingsRowKind kind;
+    int controlId;
+    const WCHAR* section;       // Starts a new card with this heading when not NULL
+    const WCHAR* text;          // "Title\nDescription"
+    size_t configOffset;        // Offset of the int in Config that this row edits
+    int minValue;               // ROW_NUMBER only, as are the fields below
+    int maxValue;
+    int step;
+    const WCHAR* unit;
+} SettingsRowDef;
+
+typedef struct {
+    SettingsRowDef def;
+    HWND hHeading;
+    HWND hLabel;
+    HWND hControl;
+    HWND hSpinner;
+    HWND hOptions[UI_THEME_MAX + 1];
+    RECT rect;                  // Content coordinates (before scrolling)
+    RECT fieldRect;
+} SettingsRow;
+
+typedef struct {
+    HWND hPanel;                // Scrollable child that holds the rows
+    HWND hConfig;
+    HWND hApply;
+    HWND hClose;
+    HWND hLastFocus;
+    HFONT hBodyFont;
+    HFONT hCaptionFont;
+    HFONT hHeadingFont;
+    HFONT hGlyphFont;
+    HBRUSH hWindowBrush;
+    HBRUSH hFieldBrush;
+    UiPalette palette;
+    SettingsRow rows[MAX_SETTINGS_ROWS];
+    int rowCount;
+    RECT cards[MAX_SETTINGS_CARDS];
+    int cardCount;
+    int titleHeight;
+    int captionHeight;
+    int contentHeight;
+    int scrollPos;
+    int wheelDelta;             // Fraction of a wheel step not yet scrolled
+    int isPopulating;           // Ignore change notifications while controls are being filled
+} SettingsWindow;
 
 typedef struct {
     HWND hWnd;
@@ -198,6 +252,7 @@ typedef struct {
     DWORD manualActivationTime;
     int isManualActivation;
     int displaysOff;
+    DWORD displayIdleStart;         // Earliest tick the display-off countdown may start from
     HPOWERNOTIFY hDisplayStateNotify;
 } AppState;
 
@@ -207,14 +262,9 @@ static HANDLE g_hInstanceMutex = NULL;  // Single-instance mutex (kept for app l
 static UINT g_settingsDpi = 96;
 static HBRUSH g_blackBrush = NULL;
 static HWND g_hSettingsDialog = NULL;
-static HFONT g_hSettingsFont = NULL;
 static HICON g_hIconActive = NULL;
 static HICON g_hIconInactive = NULL;
-static HWND g_hTooltipControl = NULL;
-static HBRUSH g_hSettingsBackgroundBrush = NULL;
-static HBRUSH g_hSettingsControlBrush = NULL;
-static SettingsThemeColors g_settingsColors = {0};
-static int g_settingsBrushTheme = -1;
+static SettingsWindow g_settings;
 static int g_monitorCount = 0;
 static int g_currentMonitorIndex = 0;
 static MonitorInfo g_monitors[MAX_MONITOR_COUNT];
@@ -226,29 +276,26 @@ int ClampInt(int value, int minValue, int maxValue) {
     return value;
 }
 
-void ClampConfigValues() {
-    g_app.config.idleTimeout = ClampInt(g_app.config.idleTimeout, MIN_IDLE_TIMEOUT_SEC, MAX_IDLE_TIMEOUT_SEC);
-    g_app.config.checkInterval = ClampInt(g_app.config.checkInterval, MIN_CHECK_INTERVAL_MS, MAX_CHECK_INTERVAL_MS);
-    g_app.config.pixelShiftCompensation = ClampInt(
-        g_app.config.pixelShiftCompensation,
+void ClampConfigValues(Config* config) {
+    config->idleTimeout = ClampInt(config->idleTimeout, MIN_IDLE_TIMEOUT_SEC, MAX_IDLE_TIMEOUT_SEC);
+    config->checkInterval = ClampInt(config->checkInterval, MIN_CHECK_INTERVAL_MS, MAX_CHECK_INTERVAL_MS);
+    config->pixelShiftCompensation = ClampInt(
+        config->pixelShiftCompensation,
         MIN_PIXEL_SHIFT_COMPENSATION,
         MAX_PIXEL_SHIFT_COMPENSATION
     );
 
-    g_app.config.mediaDetectionEnabled = g_app.config.mediaDetectionEnabled ? 1 : 0;
-    g_app.config.startupEnabled = g_app.config.startupEnabled ? 1 : 0;
-    g_app.config.debugMode = g_app.config.debugMode ? 1 : 0;
-    g_app.config.perMonitorInputDetection = g_app.config.perMonitorInputDetection ? 1 : 0;
-    g_app.config.allowScreenSaverDuringTwitchMedia = g_app.config.allowScreenSaverDuringTwitchMedia ? 1 : 0;
-    g_app.config.uiTheme = ClampInt(g_app.config.uiTheme, UI_THEME_LIGHT, UI_THEME_MAX);
+    config->mediaDetectionEnabled = config->mediaDetectionEnabled ? 1 : 0;
+    config->startupEnabled = config->startupEnabled ? 1 : 0;
+    config->debugMode = config->debugMode ? 1 : 0;
+    config->perMonitorInputDetection = config->perMonitorInputDetection ? 1 : 0;
+    config->allowScreenSaverDuringTwitchMedia = config->allowScreenSaverDuringTwitchMedia ? 1 : 0;
+    config->turnOffDisplaysWhenIdle = config->turnOffDisplaysWhenIdle ? 1 : 0;
+    config->uiTheme = ClampInt(config->uiTheme, UI_THEME_LIGHT, UI_THEME_MAX);
 }
 
 int IsAppUiActive() {
     return g_app.trayMenuActive || g_hSettingsDialog != NULL;
-}
-
-int IsDarkSettingsTheme() {
-    return g_app.config.uiTheme == UI_THEME_DARK || g_app.config.uiTheme == UI_THEME_OLED;
 }
 
 const char* GetUiThemeName(int theme) {
@@ -261,135 +308,6 @@ const char* GetUiThemeName(int theme) {
         default:
             return "Light";
     }
-}
-
-void DeleteSettingsThemeBrushes() {
-    if (g_hSettingsBackgroundBrush) {
-        DeleteObject(g_hSettingsBackgroundBrush);
-        g_hSettingsBackgroundBrush = NULL;
-    }
-
-    if (g_hSettingsControlBrush) {
-        DeleteObject(g_hSettingsControlBrush);
-        g_hSettingsControlBrush = NULL;
-    }
-
-    g_settingsBrushTheme = -1;
-}
-
-void UpdateSettingsThemeResources() {
-    int theme = g_app.config.uiTheme;
-    if (g_settingsBrushTheme == theme) {
-        return;
-    }
-
-    DeleteSettingsThemeBrushes();
-
-    if (theme == UI_THEME_OLED) {
-        g_settingsColors.background = RGB(0, 0, 0);
-        g_settingsColors.controlBackground = RGB(8, 8, 8);
-        g_settingsColors.text = RGB(246, 248, 250);
-        g_settingsColors.disabledText = RGB(112, 112, 112);
-        g_settingsColors.buttonBackground = RGB(14, 14, 14);
-        g_settingsColors.buttonHot = RGB(26, 32, 30);
-        g_settingsColors.buttonPressed = RGB(6, 28, 24);
-        g_settingsColors.border = RGB(64, 64, 64);
-        g_settingsColors.focus = RGB(0, 200, 170);
-    } else if (theme == UI_THEME_DARK) {
-        g_settingsColors.background = RGB(30, 31, 36);
-        g_settingsColors.controlBackground = RGB(42, 44, 50);
-        g_settingsColors.text = RGB(242, 244, 248);
-        g_settingsColors.disabledText = RGB(135, 139, 148);
-        g_settingsColors.buttonBackground = RGB(48, 51, 58);
-        g_settingsColors.buttonHot = RGB(58, 64, 72);
-        g_settingsColors.buttonPressed = RGB(36, 47, 54);
-        g_settingsColors.border = RGB(86, 91, 102);
-        g_settingsColors.focus = RGB(59, 189, 214);
-    } else {
-        g_settingsColors.background = GetSysColor(COLOR_WINDOW);
-        g_settingsColors.controlBackground = GetSysColor(COLOR_WINDOW);
-        g_settingsColors.text = GetSysColor(COLOR_WINDOWTEXT);
-        g_settingsColors.disabledText = GetSysColor(COLOR_GRAYTEXT);
-        g_settingsColors.buttonBackground = GetSysColor(COLOR_BTNFACE);
-        g_settingsColors.buttonHot = GetSysColor(COLOR_BTNHIGHLIGHT);
-        g_settingsColors.buttonPressed = GetSysColor(COLOR_BTNSHADOW);
-        g_settingsColors.border = GetSysColor(COLOR_BTNSHADOW);
-        g_settingsColors.focus = GetSysColor(COLOR_HIGHLIGHT);
-    }
-
-    if (IsDarkSettingsTheme()) {
-        g_hSettingsBackgroundBrush = CreateSolidBrush(g_settingsColors.background);
-        g_hSettingsControlBrush = CreateSolidBrush(g_settingsColors.controlBackground);
-    }
-
-    g_settingsBrushTheme = theme;
-}
-
-void ApplySettingsTitleBarTheme(HWND hWnd) {
-    if (!hWnd) return;
-
-    BOOL useDark = IsDarkSettingsTheme() ? TRUE : FALSE;
-    HRESULT hr = DwmSetWindowAttribute(
-        hWnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &useDark,
-        sizeof(useDark)
-    );
-
-    if (FAILED(hr)) {
-        DwmSetWindowAttribute(
-            hWnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY,
-            &useDark,
-            sizeof(useDark)
-        );
-    }
-}
-
-void RefreshSettingsDialogTheme(HWND hWnd) {
-    if (!hWnd) return;
-
-    UpdateSettingsThemeResources();
-    ApplySettingsTitleBarTheme(hWnd);
-    RedrawWindow(hWnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-}
-
-void DrawSettingsButton(const DRAWITEMSTRUCT* drawItem) {
-    if (!drawItem) return;
-
-    UpdateSettingsThemeResources();
-
-    int isDisabled = (drawItem->itemState & ODS_DISABLED) != 0;
-    int isPressed = (drawItem->itemState & ODS_SELECTED) != 0;
-    int isHot = (drawItem->itemState & ODS_HOTLIGHT) != 0;
-    int hasFocus = (drawItem->itemState & ODS_FOCUS) != 0;
-
-    COLORREF background = g_settingsColors.buttonBackground;
-    if (isPressed) {
-        background = g_settingsColors.buttonPressed;
-    } else if (isHot) {
-        background = g_settingsColors.buttonHot;
-    }
-
-    HBRUSH backgroundBrush = CreateSolidBrush(background);
-    FillRect(drawItem->hDC, &drawItem->rcItem, backgroundBrush);
-    DeleteObject(backgroundBrush);
-
-    HBRUSH borderBrush = CreateSolidBrush(hasFocus ? g_settingsColors.focus : g_settingsColors.border);
-    FrameRect(drawItem->hDC, &drawItem->rcItem, borderBrush);
-    DeleteObject(borderBrush);
-
-    char text[128];
-    GetWindowTextA(drawItem->hwndItem, text, sizeof(text));
-
-    RECT textRect = drawItem->rcItem;
-    if (isPressed) {
-        OffsetRect(&textRect, 1, 1);
-    }
-
-    SetBkMode(drawItem->hDC, TRANSPARENT);
-    SetTextColor(drawItem->hDC, isDisabled ? g_settingsColors.disabledText : g_settingsColors.text);
-    DrawTextA(drawItem->hDC, text, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 void EnsureCursorVisible(const char* reason) {
@@ -435,31 +353,6 @@ void HideCursorForScreenSaver(const char* reason) {
 
 int ScaleDPI(int value) {
     return MulDiv(value, g_settingsDpi, 96);
-}
-
-UINT GetDpiForWindowCompat(HWND hWnd) {
-    // GetDpiForWindow requires Windows 10 1607+
-    typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-    static PFN_GetDpiForWindow pfnGetDpiForWindow = NULL;
-    static int checked = 0;
-
-    if (!checked) {
-        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-        if (hUser32) {
-            pfnGetDpiForWindow = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
-        }
-        checked = 1;
-    }
-
-    if (pfnGetDpiForWindow && hWnd) {
-        return pfnGetDpiForWindow(hWnd);
-    }
-
-    // Fallback for older Windows versions
-    HDC hdc = GetDC(hWnd);
-    UINT dpi = GetDeviceCaps(hdc, LOGPIXELSX);
-    ReleaseDC(hWnd, hdc);
-    return dpi ? dpi : 96;
 }
 
 void GetAppDataPath(char* buffer, size_t bufferSize) {
@@ -830,6 +723,8 @@ void LoadConfig() {
                     g_app.config.perMonitorInputDetection = atoi(value);
                 } else if (strcmp(key, "pixelShiftCompensation") == 0) {
                     g_app.config.pixelShiftCompensation = atoi(value);
+                } else if (strcmp(key, "turnOffDisplaysWhenIdle") == 0) {
+                    g_app.config.turnOffDisplaysWhenIdle = atoi(value);
                 } else if (strcmp(key, "uiTheme") == 0) {
                     g_app.config.uiTheme = atoi(value);
                 } else if (strncmp(key, "monitorEnabled_", 15) == 0) {
@@ -884,7 +779,7 @@ void LoadConfig() {
         }
     }
 
-    ClampConfigValues();
+    ClampConfigValues(&g_app.config);
 }
 
 void SaveConfig() {
@@ -903,6 +798,7 @@ void SaveConfig() {
         fprintf(f, "debugMode=%d\n", g_app.config.debugMode);
         fprintf(f, "perMonitorInputDetection=%d\n", g_app.config.perMonitorInputDetection);
         fprintf(f, "pixelShiftCompensation=%d\n", g_app.config.pixelShiftCompensation);
+        fprintf(f, "turnOffDisplaysWhenIdle=%d\n", g_app.config.turnOffDisplaysWhenIdle);
         fprintf(f, "uiTheme=%d\n", g_app.config.uiTheme);
         // Save monitor settings using persistent device path as key, with comment showing friendly name
         for (int i = 0; i < g_monitorCount; i++) {
@@ -1532,8 +1428,9 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
     if (mappedMonitorCount == 0 && !usedTwitchBypass) {
         // If Windows reports media playback but we cannot map it to a visible window, keep
         // the previous conservative behavior so playback is not accidentally covered.
+        // Turning off displays affects every monitor, including ones without the screen saver.
         for (int i = 0; i < g_monitorCount; i++) {
-            mediaOnMonitor[i] = g_monitorStates[i].enabled ? 1 : 0;
+            mediaOnMonitor[i] = (g_monitorStates[i].enabled || g_app.config.turnOffDisplaysWhenIdle) ? 1 : 0;
         }
         usedGlobalFallback = 1;
     }
@@ -1843,7 +1740,29 @@ void FinishScreenSaverActivation(const char* reason) {
 // HWND_BROADCAST so a hung application cannot block the request.
 void TurnOffDisplays() {
     LogMessage("Turning off displays");
+    g_app.displayIdleStart = GetTickCount();
     DefWindowProcW(g_app.hWnd, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+}
+
+// Idle handling for turnOffDisplaysWhenIdle. Returns 1 if the displays were told to turn off.
+// Like the Windows timeout, the countdown restarts after media stops, and after the displays wake
+// without input (for example for a notification), so they never blank again right away.
+int TurnOffDisplaysIfIdle() {
+    int mediaOnMonitor[MAX_MONITOR_COUNT];
+    DWORD now = GetTickCount();
+
+    // Displays can only be turned off together, so media on any monitor keeps all of them on
+    if (UpdateMediaMonitorStates(mediaOnMonitor)) {
+        g_app.displayIdleStart = now;
+        return 0;
+    }
+
+    DWORD idleTime = min(GetIdleTime(), now - g_app.displayIdleStart);
+    if (idleTime < (DWORD)g_app.config.idleTimeout * 1000) return 0;
+
+    LogMessage("Timer: Idle timeout reached (idle: %lums)", idleTime);
+    TurnOffDisplays();
+    return 1;
 }
 
 void OpenConfigFileLocation() {
@@ -1857,105 +1776,944 @@ void OpenConfigFileLocation() {
     ShellExecuteA(NULL, "open", "explorer.exe", selectCmd, NULL, SW_SHOW);
 }
 
-LRESULT CALLBACK SettingsDialogProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+// ---------------------------------------------------------------------------------------------
+// Settings window
+//
+// The window is a list of rows described by SettingsRowDef. Every row is a real Win32 control
+// (check box, radio button, edit, up-down), so keyboard and screen reader behavior comes from
+// Windows; only the painting is custom. Rows live in a scrollable child panel above a fixed footer.
+// ---------------------------------------------------------------------------------------------
+
+static const SettingsRowDef g_idleRows[] = {
+    { ROW_NUMBER, IDC_TIMEOUT_EDIT, L"When idle",
+      L"Idle timeout\nTime without input before monitors go dark",
+      offsetof(Config, idleTimeout), MIN_IDLE_TIMEOUT_SEC, MAX_IDLE_TIMEOUT_SEC, 5, L"sec" },
+    { ROW_TOGGLE, IDC_DISPLAY_OFF_CHECK, NULL,
+      L"Turn off displays\nPower off all monitors instead of showing a black screen",
+      offsetof(Config, turnOffDisplaysWhenIdle) },
+    { ROW_TOGGLE, IDC_PERMONITOR_CHECK, NULL,
+      L"Track input per monitor\nLet unused monitors go dark while you work on another",
+      offsetof(Config, perMonitorInputDetection) },
+    { ROW_TOGGLE, IDC_MEDIA_CHECK, NULL,
+      L"Pause during media playback\nKeep a monitor on while media is playing on it",
+      offsetof(Config, mediaDetectionEnabled) },
+    { ROW_TOGGLE, IDC_TWITCH_MEDIA_CHECK, NULL,
+      L"Ignore Twitch playback\nLet monitors go dark over Twitch, useful for Drops",
+      offsetof(Config, allowScreenSaverDuringTwitchMedia) },
+};
+
+static const SettingsRowDef g_appRows[] = {
+    { ROW_TOGGLE, IDC_STARTUP_CHECK, L"App",
+      L"Run at startup\nStart OLED Aegis when you sign in to Windows",
+      offsetof(Config, startupEnabled) },
+    { ROW_THEME, IDC_THEME_BASE, NULL,
+      L"Theme\nOLED uses pure black surfaces",
+      offsetof(Config, uiTheme) },
+    { ROW_NUMBER, IDC_PIXELSHIFT_EDIT, L"Advanced",
+      L"Pixel shift compensation\nCovers exposed edges. Try 4\x2013" L"8 on QD-OLED panels",
+      offsetof(Config, pixelShiftCompensation), MIN_PIXEL_SHIFT_COMPENSATION, MAX_PIXEL_SHIFT_COMPENSATION, 1, L"px" },
+    { ROW_NUMBER, IDC_INTERVAL_EDIT, NULL,
+      L"Check interval\nHow often to check for input and media",
+      offsetof(Config, checkInterval), MIN_CHECK_INTERVAL_MS, MAX_CHECK_INTERVAL_MS, 250, L"ms" },
+    { ROW_TOGGLE, IDC_DEBUG_CHECK, NULL,
+      L"Debug logging\nWrites oled_aegis_debug.log next to the config file",
+      offsetof(Config, debugMode) },
+};
+
+static const WCHAR* const g_themeNames[UI_THEME_MAX + 1] = { L"Light", L"Dark", L"OLED" };
+
+static int* ConfigField(Config* config, const SettingsRow* row) {
+    return (int*)((char*)config + row->def.configOffset);
+}
+
+static SettingsRow* FindSettingsRow(HWND hControl) {
+    for (int i = 0; i < g_settings.rowCount; i++) {
+        SettingsRow* row = &g_settings.rows[i];
+        if (row->hControl == hControl || row->hSpinner == hControl || row->hLabel == hControl) return row;
+        for (int option = 0; option <= UI_THEME_MAX; option++) {
+            if (row->hOptions[option] && row->hOptions[option] == hControl) return row;
+        }
+    }
+    return NULL;
+}
+
+// Row rectangles are stored in content coordinates; convert to panel client coordinates.
+static RECT ScrolledRect(const RECT* contentRect) {
+    RECT rect = *contentRect;
+    OffsetRect(&rect, 0, -g_settings.scrollPos);
+    return rect;
+}
+
+// The focus ring only appears for keyboard users, following the system's UI state.
+static int ShouldDrawFocus(HWND hControl) {
+    return GetFocus() == hControl && !(SendMessageW(hControl, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+}
+
+static void DrawFocusRing(UiCanvas* canvas, const RECT* rect, int radius, COLORREF fill) {
+    UiRoundRect(canvas, rect, radius, fill, g_settings.palette.text, ScaleDPI(2));
+}
+
+// Row text is "Title\nDescription". Keeping both in the control text lets screen readers announce both.
+static void DrawRowText(UiCanvas* canvas, HWND hControl, RECT rect, int enabled) {
+    const UiPalette* palette = &g_settings.palette;
+    const UINT format = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    WCHAR text[SETTINGS_TEXT_MAX];
+    GetWindowTextW(hControl, text, SETTINGS_TEXT_MAX);
+
+    WCHAR* description = wcschr(text, L'\n');
+    if (description) *description++ = L'\0';
+
+    rect.top += (rect.bottom - rect.top - g_settings.titleHeight - g_settings.captionHeight) / 2;
+    UiDrawText(canvas->hdc, g_settings.hBodyFont, enabled ? palette->text : palette->textDisabled,
+               text, -1, &rect, format);
+
+    if (description) {
+        rect.top += g_settings.titleHeight;
+        UiDrawText(canvas->hdc, g_settings.hCaptionFont, enabled ? palette->textSecondary : palette->textDisabled,
+                   description, -1, &rect, format);
+    }
+}
+
+static void DrawToggleRow(UiCanvas* canvas, HWND hControl, UINT state) {
+    const UiPalette* palette = &g_settings.palette;
+    RECT rect = canvas->rect;
+    int enabled = !(state & CDIS_DISABLED);
+    int checked = SendMessageW(hControl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+    COLORREF background = palette->card;
+    if (state & CDIS_SELECTED) {
+        background = palette->pressed;
+    } else if (state & CDIS_HOT) {
+        background = palette->hover;
+    }
+
+    UiFillRect(canvas, &rect, palette->card);
+    if (ShouldDrawFocus(hControl)) {
+        DrawFocusRing(canvas, &rect, ScaleDPI(5), background);
+    } else if (background != palette->card) {
+        UiRoundRect(canvas, &rect, ScaleDPI(5), background, background, 0);
+    }
+
+    RECT track;
+    track.right = rect.right - ScaleDPI(SETTINGS_ROW_PADDING);
+    track.left = track.right - ScaleDPI(40);
+    track.top = rect.top + (rect.bottom - rect.top - ScaleDPI(20)) / 2;
+    track.bottom = track.top + ScaleDPI(20);
+
+    COLORREF outline = enabled ? palette->outline : palette->textDisabled;
+    COLORREF knob = outline;
+    if (checked) {
+        COLORREF fill = enabled ? palette->accent : palette->textDisabled;
+        UiRoundRect(canvas, &track, ScaleDPI(10), fill, fill, 0);
+        knob = enabled ? palette->onAccent : palette->card;
+    } else {
+        UiRoundRect(canvas, &track, ScaleDPI(10), background, outline, max(1, ScaleDPI(1)));
+    }
+
+    int inset = ScaleDPI(4);
+    int knobSize = track.bottom - track.top - 2 * inset;
+    RECT knobRect;
+    knobRect.left = checked ? track.right - inset - knobSize : track.left + inset;
+    knobRect.right = knobRect.left + knobSize;
+    knobRect.top = track.top + inset;
+    knobRect.bottom = knobRect.top + knobSize;
+    UiRoundRect(canvas, &knobRect, knobSize, knob, knob, 0);
+
+    RECT textRect = rect;
+    textRect.left += ScaleDPI(SETTINGS_ROW_PADDING);
+    textRect.right = track.left - ScaleDPI(SETTINGS_ROW_PADDING);
+    DrawRowText(canvas, hControl, textRect, enabled);
+}
+
+static void DrawThemeOption(UiCanvas* canvas, HWND hControl, UINT state) {
+    const UiPalette* palette = &g_settings.palette;
+    RECT rect = canvas->rect;
+    int checked = SendMessageW(hControl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+    COLORREF background = palette->field;
+    if (checked) {
+        background = palette->accent;
+    } else if (state & CDIS_SELECTED) {
+        background = palette->pressed;
+    } else if (state & CDIS_HOT) {
+        background = palette->hover;
+    }
+
+    UiFillRect(canvas, &rect, palette->field);
+    if (ShouldDrawFocus(hControl)) {
+        DrawFocusRing(canvas, &rect, ScaleDPI(4), background);
+    } else {
+        UiRoundRect(canvas, &rect, ScaleDPI(4), background, background, 0);
+    }
+
+    WCHAR text[SETTINGS_TEXT_MAX];
+    GetWindowTextW(hControl, text, SETTINGS_TEXT_MAX);
+    UiDrawText(canvas->hdc, g_settings.hBodyFont, checked ? palette->onAccent : palette->text, text, -1, &rect,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void DrawFooterButton(UiCanvas* canvas, HWND hControl, UINT state) {
+    const UiPalette* palette = &g_settings.palette;
+    RECT rect = canvas->rect;
+    int enabled = !(state & CDIS_DISABLED);
+    int isPrimary = hControl == g_settings.hApply && enabled;
+
+    COLORREF fill = isPrimary ? palette->accent : palette->card;
+    if (state & CDIS_SELECTED) {
+        fill = isPrimary ? palette->accentPressed : palette->pressed;
+    } else if (state & CDIS_HOT) {
+        fill = isPrimary ? palette->accentHover : palette->hover;
+    }
+
+    COLORREF border = isPrimary ? fill : (enabled ? palette->outline : palette->divider);
+    COLORREF textColor = isPrimary ? palette->onAccent : (enabled ? palette->text : palette->textDisabled);
+
+    UiFillRect(canvas, &rect, palette->window);
+    if (ShouldDrawFocus(hControl)) {
+        DrawFocusRing(canvas, &rect, ScaleDPI(5), fill);
+    } else {
+        UiRoundRect(canvas, &rect, ScaleDPI(5), fill, border, max(1, ScaleDPI(1)));
+    }
+
+    WCHAR text[SETTINGS_TEXT_MAX];
+    GetWindowTextW(hControl, text, SETTINGS_TEXT_MAX);
+    UiDrawText(canvas->hdc, g_settings.hBodyFont, textColor, text, -1, &rect,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static LRESULT HandleSettingsButtonDraw(const NMCUSTOMDRAW* draw) {
+    if (draw->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+
+    HWND hControl = draw->hdr.hwndFrom;
+    RECT rect;
+    GetClientRect(hControl, &rect);
+
+    UiCanvas canvas;
+    if (!UiBeginCanvas(&canvas, draw->hdc, &rect)) return CDRF_DODEFAULT;
+
+    SettingsRow* row = FindSettingsRow(hControl);
+    if (!row) {
+        DrawFooterButton(&canvas, hControl, draw->uItemState);
+    } else if (row->def.kind == ROW_THEME) {
+        DrawThemeOption(&canvas, hControl, draw->uItemState);
+    } else {
+        DrawToggleRow(&canvas, hControl, draw->uItemState);
+    }
+
+    UiEndCanvas(&canvas);
+    return CDRF_SKIPDEFAULT;
+}
+
+// Keeps the native up-down behavior (auto-repeat, acceleration, buddy updates) and replaces its painting.
+static LRESULT CALLBACK SpinnerSubclassProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                            UINT_PTR subclassId, DWORD_PTR refData) {
     switch (message) {
         case WM_ERASEBKGND:
-            if (IsDarkSettingsTheme()) {
-                UpdateSettingsThemeResources();
-                RECT rect;
-                GetClientRect(hWnd, &rect);
-                FillRect((HDC)wParam, &rect, g_hSettingsBackgroundBrush);
-                return 1;
+            return 1;
+
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hWnd, &ps);
+            RECT rect;
+            GetClientRect(hWnd, &rect);
+
+            POINT cursor;
+            GetCursorPos(&cursor);
+            int isHot = WindowFromPoint(cursor) == hWnd;
+            ScreenToClient(hWnd, &cursor);
+
+            UiCanvas canvas;
+            if (UiBeginCanvas(&canvas, hdc, &rect)) {
+                const UiPalette* palette = &g_settings.palette;
+                UiFillRect(&canvas, &rect, palette->field);
+
+                for (int half = 0; half < 2; half++) {
+                    RECT button = rect;
+                    int middle = (rect.top + rect.bottom) / 2;
+                    if (half == 0) button.bottom = middle; else button.top = middle;
+
+                    if (isHot && PtInRect(&button, cursor)) {
+                        COLORREF fill = GetCapture() == hWnd ? palette->pressed : palette->hover;
+                        UiRoundRect(&canvas, &button, ScaleDPI(3), fill, fill, 0);
+                    }
+
+                    WCHAR glyph = half == 0 ? UI_GLYPH_CHEVRON_UP : UI_GLYPH_CHEVRON_DOWN;
+                    UiDrawText(canvas.hdc, g_settings.hGlyphFont, palette->text, &glyph, 1, &button,
+                               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                UiEndCanvas(&canvas);
             }
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE:
+        case WM_MOUSELEAVE:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        {
+            LRESULT result = DefSubclassProc(hWnd, message, wParam, lParam);
+            InvalidateRect(hWnd, NULL, FALSE);
+            return result;
+        }
+
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hWnd, SpinnerSubclassProc, subclassId);
             break;
+    }
+    return DefSubclassProc(hWnd, message, wParam, lParam);
+}
+
+static void PaintSettingsPanel(HWND hPanel) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hPanel, &ps);
+    RECT client;
+    GetClientRect(hPanel, &client);
+
+    UiCanvas canvas;
+    if (UiBeginCanvas(&canvas, hdc, &client)) {
+        const UiPalette* palette = &g_settings.palette;
+        int hairline = max(1, ScaleDPI(1));
+        UiFillRect(&canvas, &client, palette->window);
+
+        for (int i = 0; i < g_settings.cardCount; i++) {
+            RECT card = ScrolledRect(&g_settings.cards[i]);
+            UiRoundRect(&canvas, &card, ScaleDPI(8), palette->card, palette->divider, hairline);
+        }
+
+        for (int i = 0; i < g_settings.rowCount; i++) {
+            const SettingsRow* row = &g_settings.rows[i];
+            RECT rect = ScrolledRect(&row->rect);
+
+            if (!row->def.section) {
+                RECT divider = rect;
+                divider.left += ScaleDPI(SETTINGS_ROW_PADDING);
+                divider.right -= ScaleDPI(SETTINGS_ROW_PADDING);
+                divider.top -= ScaleDPI(SETTINGS_ROW_GAP) + hairline;
+                divider.bottom = divider.top + hairline;
+                UiFillRect(&canvas, &divider, palette->divider);
+            }
+
+            if (row->def.kind == ROW_TOGGLE) continue;
+
+            RECT field = ScrolledRect(&row->fieldRect);
+            int focused = row->def.kind == ROW_NUMBER && GetFocus() == row->hControl;
+            UiRoundRect(&canvas, &field, ScaleDPI(5), palette->field,
+                        focused ? palette->accent : palette->outline, focused ? ScaleDPI(2) : hairline);
+
+            if (row->def.kind == ROW_NUMBER) {
+                field.left += ScaleDPI(SETTINGS_EDIT_WIDTH + 14);
+                UiDrawText(canvas.hdc, g_settings.hCaptionFont, palette->textSecondary, row->def.unit, -1, &field,
+                           DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+        UiEndCanvas(&canvas);
+    }
+    EndPaint(hPanel, &ps);
+}
+
+static void ReadSettingsControls(Config* config) {
+    for (int i = 0; i < g_settings.rowCount; i++) {
+        SettingsRow* row = &g_settings.rows[i];
+        int* field = ConfigField(config, row);
+
+        switch (row->def.kind) {
+            case ROW_TOGGLE:
+                *field = SendMessageW(row->hControl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                break;
+            case ROW_NUMBER:
+                *field = (int)GetDlgItemInt(g_settings.hPanel, row->def.controlId, NULL, FALSE);
+                break;
+            case ROW_THEME:
+                for (int theme = 0; theme <= UI_THEME_MAX; theme++) {
+                    if (SendMessageW(row->hOptions[theme], BM_GETCHECK, 0, 0) == BST_CHECKED) *field = theme;
+                }
+                break;
+        }
+    }
+    ClampConfigValues(config);
+}
+
+// Enables Apply only when there is something to apply, and settings only when they have an effect.
+static void UpdateSettingsState(void) {
+    Config edited = g_app.config;
+    ReadSettingsControls(&edited);
+
+    EnableWindow(GetDlgItem(g_settings.hPanel, IDC_TWITCH_MEDIA_CHECK), edited.mediaDetectionEnabled);
+    EnableWindow(GetDlgItem(g_settings.hPanel, IDC_PERMONITOR_CHECK), !edited.turnOffDisplaysWhenIdle);
+
+    int isDirty = memcmp(&edited, &g_app.config, sizeof(edited)) != 0;
+    if (!isDirty && GetFocus() == g_settings.hApply) {
+        SetFocus(g_settings.hClose);  // Never leave keyboard focus on a disabled button
+    }
+    EnableWindow(g_settings.hApply, isDirty);
+}
+
+static void WriteSettingsControls(void) {
+    g_settings.isPopulating = 1;
+    for (int i = 0; i < g_settings.rowCount; i++) {
+        SettingsRow* row = &g_settings.rows[i];
+        int value = *ConfigField(&g_app.config, row);
+
+        switch (row->def.kind) {
+            case ROW_TOGGLE:
+                SendMessageW(row->hControl, BM_SETCHECK, value ? BST_CHECKED : BST_UNCHECKED, 0);
+                break;
+            case ROW_NUMBER:
+                SetDlgItemInt(g_settings.hPanel, row->def.controlId, (UINT)value, FALSE);
+                break;
+            case ROW_THEME:
+                CheckRadioButton(g_settings.hPanel, IDC_THEME_BASE, IDC_THEME_BASE + UI_THEME_MAX,
+                                 IDC_THEME_BASE + value);
+                break;
+        }
+    }
+    g_settings.isPopulating = 0;
+    UpdateSettingsState();
+}
+
+static void ScrollSettingsTo(int position) {
+    RECT client;
+    GetClientRect(g_settings.hPanel, &client);
+    position = ClampInt(position, 0, max(0, g_settings.contentHeight - client.bottom));
+    if (position == g_settings.scrollPos) return;
+
+    int delta = g_settings.scrollPos - position;
+    g_settings.scrollPos = position;
+    SetScrollPos(g_settings.hPanel, SB_VERT, position, TRUE);
+    ScrollWindowEx(g_settings.hPanel, 0, delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+    UpdateWindow(g_settings.hPanel);
+}
+
+static void ScrollFocusedSettingIntoView(void) {
+    SettingsRow* row = FindSettingsRow(GetFocus());
+    if (!row) return;
+
+    RECT client;
+    GetClientRect(g_settings.hPanel, &client);
+    int margin = ScaleDPI(SETTINGS_MARGIN);
+    int top = row->rect.top - margin;
+    if (row->def.section) top -= g_settings.titleHeight + margin;
+
+    if (top < g_settings.scrollPos) {
+        ScrollSettingsTo(top);
+    } else if (row->rect.bottom + margin > g_settings.scrollPos + client.bottom) {
+        ScrollSettingsTo(row->rect.bottom + margin - client.bottom);
+    }
+}
+
+static void HandleSettingsScroll(int request) {
+    SCROLLINFO info = {0};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_ALL;
+    GetScrollInfo(g_settings.hPanel, SB_VERT, &info);
+
+    int position = g_settings.scrollPos;
+    switch (request) {
+        case SB_LINEUP:     position -= ScaleDPI(SETTINGS_SCROLL_LINE); break;
+        case SB_LINEDOWN:   position += ScaleDPI(SETTINGS_SCROLL_LINE); break;
+        case SB_PAGEUP:     position -= (int)info.nPage; break;
+        case SB_PAGEDOWN:   position += (int)info.nPage; break;
+        case SB_TOP:        position = 0; break;
+        case SB_BOTTOM:     position = g_settings.contentHeight; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION:
+            position = info.nTrackPos;
+            break;
+    }
+    ScrollSettingsTo(position);
+}
+
+static LRESULT CALLBACK SettingsPanelProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+            PaintSettingsPanel(hWnd);
+            return 0;
+
         case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN:
-            if (IsDarkSettingsTheme()) {
-                UpdateSettingsThemeResources();
-                HDC hdc = (HDC)wParam;
-                HWND hControl = (HWND)lParam;
-                int controlId = hControl ? GetDlgCtrlID(hControl) : 0;
-                int useControlBackground = controlId == IDC_THEME_COMBO;
-                SetTextColor(hdc, g_settingsColors.text);
-                SetBkColor(hdc, useControlBackground ? g_settingsColors.controlBackground : g_settingsColors.background);
-                SetBkMode(hdc, useControlBackground ? OPAQUE : TRANSPARENT);
-                return (LRESULT)(useControlBackground ? g_hSettingsControlBrush : g_hSettingsBackgroundBrush);
-            }
-            break;
+            SetTextColor((HDC)wParam, g_settings.palette.text);
+            SetBkColor((HDC)wParam, g_settings.palette.window);
+            return (LRESULT)g_settings.hWindowBrush;
+
         case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX:
-            if (IsDarkSettingsTheme()) {
-                UpdateSettingsThemeResources();
-                HDC hdc = (HDC)wParam;
-                SetTextColor(hdc, g_settingsColors.text);
-                SetBkColor(hdc, g_settingsColors.controlBackground);
-                SetBkMode(hdc, OPAQUE);
-                return (LRESULT)g_hSettingsControlBrush;
-            }
-            break;
+            SetTextColor((HDC)wParam, g_settings.palette.text);
+            SetBkColor((HDC)wParam, g_settings.palette.field);
+            return (LRESULT)g_settings.hFieldBrush;
+
         case WM_DRAWITEM:
         {
-            DRAWITEMSTRUCT* drawItem = (DRAWITEMSTRUCT*)lParam;
-            if (drawItem &&
-                (drawItem->CtlID == IDC_APPLY_BTN ||
-                 drawItem->CtlID == IDC_CONFIG_BTN ||
-                 drawItem->CtlID == IDC_CLOSE_BTN)) {
-                DrawSettingsButton(drawItem);
-                return TRUE;
+            const DRAWITEMSTRUCT* draw = (const DRAWITEMSTRUCT*)lParam;
+            UiCanvas canvas;
+            if (UiBeginCanvas(&canvas, draw->hDC, &draw->rcItem)) {
+                UiFillRect(&canvas, &draw->rcItem, g_settings.palette.card);
+                DrawRowText(&canvas, draw->hwndItem, draw->rcItem, 1);
+                UiEndCanvas(&canvas);
+            }
+            return TRUE;
+        }
+
+        case WM_NOTIFY:
+            if (((const NMHDR*)lParam)->code == NM_CUSTOMDRAW) {
+                return HandleSettingsButtonDraw((const NMCUSTOMDRAW*)lParam);
             }
             break;
-        }
+
         case WM_COMMAND:
         {
-            int wmId = LOWORD(wParam);
-            switch (wmId) {
+            HWND hControl = (HWND)lParam;
+            SettingsRow* row = FindSettingsRow(hControl);
+            if (!row || g_settings.isPopulating) return 0;
+
+            if (row->def.kind != ROW_NUMBER) {
+                if (HIWORD(wParam) == BN_CLICKED) UpdateSettingsState();
+                return 0;
+            }
+
+            switch (HIWORD(wParam)) {
+                case EN_CHANGE:
+                    UpdateSettingsState();
+                    break;
+                case EN_SETFOCUS:
+                case EN_KILLFOCUS:
+                {
+                    if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        // Show the value that will really be used instead of clamping silently on Apply
+                        int value = (int)GetDlgItemInt(hWnd, row->def.controlId, NULL, FALSE);
+                        int clamped = ClampInt(value, row->def.minValue, row->def.maxValue);
+                        if (clamped != value || GetWindowTextLengthW(hControl) == 0) {
+                            SetDlgItemInt(hWnd, row->def.controlId, (UINT)clamped, FALSE);
+                        }
+                    }
+                    RECT field = ScrolledRect(&row->fieldRect);
+                    InvalidateRect(hWnd, &field, FALSE);
+                    break;
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN:
+        {
+            // The edit control is shorter than the field drawn around it; treat the whole field as clickable
+            POINT point = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            for (int i = 0; i < g_settings.rowCount; i++) {
+                RECT field = ScrolledRect(&g_settings.rows[i].fieldRect);
+                if (g_settings.rows[i].def.kind == ROW_NUMBER && PtInRect(&field, point)) {
+                    SetFocus(g_settings.rows[i].hControl);
+                }
+            }
+            return 0;
+        }
+
+        case WM_VSCROLL:
+            // The up-down controls also send WM_VSCROLL, with their window handle in lParam
+            if (lParam == 0) HandleSettingsScroll(LOWORD(wParam));
+            return 0;
+
+        case WM_MOUSEWHEEL:
+        {
+            g_settings.wheelDelta += GET_WHEEL_DELTA_WPARAM(wParam) * ScaleDPI(SETTINGS_SCROLL_LINE);
+            int pixels = g_settings.wheelDelta / WHEEL_DELTA;
+            g_settings.wheelDelta -= pixels * WHEEL_DELTA;
+            ScrollSettingsTo(g_settings.scrollPos - pixels);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, message, wParam, lParam);
+}
+
+static HFONT CreateSettingsFont(const LOGFONTW* base, int size, LONG weight, const WCHAR* faceName) {
+    LOGFONTW font = *base;
+    font.lfHeight = size;
+    font.lfWeight = weight;
+    if (faceName) {
+        wcscpy_s(font.lfFaceName, LF_FACESIZE, faceName);
+        font.lfCharSet = DEFAULT_CHARSET;
+        font.lfQuality = ANTIALIASED_QUALITY;  // ClearType color fringes are obvious on small icons
+    }
+    return CreateFontIndirectW(&font);
+}
+
+static int MeasureFontHeight(HDC hdc, HFONT font) {
+    TEXTMETRICW metrics;
+    HGDIOBJ oldFont = SelectObject(hdc, font);
+    GetTextMetricsW(hdc, &metrics);
+    SelectObject(hdc, oldFont);
+    return metrics.tmHeight;
+}
+
+static void DeleteSettingsFonts(void) {
+    HFONT* fonts[] = { &g_settings.hBodyFont, &g_settings.hCaptionFont, &g_settings.hHeadingFont, &g_settings.hGlyphFont };
+    for (int i = 0; i < ARRAYSIZE(fonts); i++) {
+        if (*fonts[i]) DeleteObject(*fonts[i]);
+        *fonts[i] = NULL;
+    }
+}
+
+static void CreateSettingsFonts(void) {
+    DeleteSettingsFonts();
+
+    NONCLIENTMETRICSW metrics = {0};
+    metrics.cbSize = sizeof(metrics);
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, g_settingsDpi);
+    const LOGFONTW* base = &metrics.lfMessageFont;
+    int captionSize = base->lfHeight;                  // 12px at 100%
+    int bodySize = MulDiv(captionSize, 14, 12);
+
+    g_settings.hCaptionFont = CreateSettingsFont(base, captionSize, FW_NORMAL, NULL);
+    g_settings.hBodyFont = CreateSettingsFont(base, bodySize, FW_NORMAL, NULL);
+    g_settings.hHeadingFont = CreateSettingsFont(base, bodySize, FW_SEMIBOLD, NULL);
+    g_settings.hGlyphFont = CreateSettingsFont(base, MulDiv(captionSize, 9, 12), FW_BOLD, UI_GLYPH_FONT);
+
+    HDC hdc = GetDC(NULL);
+    g_settings.titleHeight = MeasureFontHeight(hdc, g_settings.hBodyFont);
+    g_settings.captionHeight = MeasureFontHeight(hdc, g_settings.hCaptionFont);
+    ReleaseDC(NULL, hdc);
+
+    for (int i = 0; i < g_settings.rowCount; i++) {
+        const SettingsRow* row = &g_settings.rows[i];
+        if (row->hHeading) SendMessageW(row->hHeading, WM_SETFONT, (WPARAM)g_settings.hHeadingFont, FALSE);
+        if (row->def.kind == ROW_NUMBER) SendMessageW(row->hControl, WM_SETFONT, (WPARAM)g_settings.hBodyFont, FALSE);
+    }
+}
+
+static HWND CreateSettingsControl(HWND hParent, const WCHAR* className, const WCHAR* text, DWORD style, int controlId) {
+    return CreateWindowExW(0, className, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
+                           hParent, (HMENU)(INT_PTR)controlId, GetModuleHandleW(NULL), NULL);
+}
+
+static void AddSettingsRow(const SettingsRowDef* def) {
+    if (g_settings.rowCount >= MAX_SETTINGS_ROWS) return;
+
+    HWND hPanel = g_settings.hPanel;
+    SettingsRow* row = &g_settings.rows[g_settings.rowCount++];
+    row->def = *def;
+
+    if (def->section) {
+        row->hHeading = CreateSettingsControl(hPanel, L"STATIC", def->section, SS_NOPREFIX, 0);
+    }
+
+    if (def->kind == ROW_TOGGLE) {
+        row->hControl = CreateSettingsControl(hPanel, L"BUTTON", def->text,
+                                              WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, def->controlId);
+        return;
+    }
+
+    // The label must directly precede its control so screen readers associate the two
+    row->hLabel = CreateSettingsControl(hPanel, L"STATIC", def->text, SS_OWNERDRAW, 0);
+
+    if (def->kind == ROW_NUMBER) {
+        row->hControl = CreateSettingsControl(hPanel, L"EDIT", L"", WS_TABSTOP | WS_GROUP | ES_NUMBER | ES_RIGHT,
+                                              def->controlId);
+        SendMessageW(row->hControl, EM_SETLIMITTEXT, 5, 0);
+
+        row->hSpinner = CreateSettingsControl(hPanel, UPDOWN_CLASSW, L"",
+                                              UDS_SETBUDDYINT | UDS_ARROWKEYS | UDS_NOTHOUSANDS, 0);
+        UDACCEL step = { 0, (UINT)def->step };
+        SendMessageW(row->hSpinner, UDM_SETBUDDY, (WPARAM)row->hControl, 0);
+        SendMessageW(row->hSpinner, UDM_SETRANGE32, (WPARAM)def->minValue, (LPARAM)def->maxValue);
+        SendMessageW(row->hSpinner, UDM_SETACCEL, 1, (LPARAM)&step);
+        SetWindowSubclass(row->hSpinner, SpinnerSubclassProc, 1, 0);
+    } else {
+        for (int theme = 0; theme <= UI_THEME_MAX; theme++) {
+            row->hOptions[theme] = CreateSettingsControl(hPanel, L"BUTTON", g_themeNames[theme],
+                                                         BS_AUTORADIOBUTTON | (theme == 0 ? WS_TABSTOP | WS_GROUP : 0),
+                                                         def->controlId + theme);
+        }
+    }
+}
+
+static void CreateSettingsControls(HWND hDialog) {
+    g_settings.hPanel = CreateWindowExW(WS_EX_CONTROLPARENT, SETTINGS_PANEL_CLASS, L"",
+                                        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL,
+                                        0, 0, 0, 0, hDialog, NULL, GetModuleHandleW(NULL), NULL);
+
+    for (int i = 0; i < ARRAYSIZE(g_idleRows); i++) AddSettingsRow(&g_idleRows[i]);
+
+    for (int i = 0; i < g_monitorCount; i++) {
+        WCHAR name[ARRAYSIZE(g_monitors[i].friendlyName)];
+        MultiByteToWideChar(CP_UTF8, 0, g_monitors[i].friendlyName, -1, name, ARRAYSIZE(name));
+
+        WCHAR text[SETTINGS_TEXT_MAX];
+        swprintf_s(text, SETTINGS_TEXT_MAX, L"%s\n%d \xD7 %d%s", name, g_monitors[i].width, g_monitors[i].height,
+                   g_monitors[i].isPrimary ? L" \xB7 Primary" : L"");
+
+        SettingsRowDef def = { ROW_TOGGLE, IDC_MONITOR_BASE + i, i == 0 ? L"Monitors" : NULL, text,
+                               offsetof(Config, monitorsEnabled) + i * sizeof(int) };
+        AddSettingsRow(&def);
+    }
+
+    for (int i = 0; i < ARRAYSIZE(g_appRows); i++) AddSettingsRow(&g_appRows[i]);
+
+    g_settings.hConfig = CreateSettingsControl(hDialog, L"BUTTON", L"Show config file", WS_TABSTOP | WS_GROUP, IDC_CONFIG_BTN);
+    g_settings.hApply = CreateSettingsControl(hDialog, L"BUTTON", L"Apply", WS_TABSTOP | WS_GROUP, IDC_APPLY_BTN);
+    g_settings.hClose = CreateSettingsControl(hDialog, L"BUTTON", L"Close", WS_TABSTOP | WS_GROUP, IDC_CLOSE_BTN);
+}
+
+static void PlaceControl(HWND hControl, int x, int y, int width, int height) {
+    SetWindowPos(hControl, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Positions every row at the current DPI and records the geometry used for painting and scrolling.
+static void LayoutSettingsRows(void) {
+    int margin = ScaleDPI(SETTINGS_MARGIN);
+    int padding = ScaleDPI(SETTINGS_ROW_PADDING);
+    int gap = ScaleDPI(SETTINGS_ROW_GAP);
+    int hairline = max(1, ScaleDPI(1));
+    int left = margin;
+    int right = ScaleDPI(SETTINGS_WIDTH) - margin;
+    int rowHeight = g_settings.titleHeight + g_settings.captionHeight + ScaleDPI(12);
+    int fieldHeight = ScaleDPI(32);
+    int y = ScaleDPI(8);
+
+    g_settings.cardCount = 0;
+    g_settings.scrollPos = 0;
+
+    for (int i = 0; i < g_settings.rowCount; i++) {
+        SettingsRow* row = &g_settings.rows[i];
+
+        if (row->def.section) {
+            if (i > 0) y += gap + ScaleDPI(20);
+            PlaceControl(row->hHeading, left, y, right - left, g_settings.titleHeight);
+            y += g_settings.titleHeight + ScaleDPI(8);
+
+            SetRect(&g_settings.cards[g_settings.cardCount++], left, y, right, y);
+            y += gap;
+        } else {
+            y += 2 * gap + hairline;
+        }
+
+        SetRect(&row->rect, left + gap, y, right - gap, y + rowHeight);
+        y += rowHeight;
+        g_settings.cards[g_settings.cardCount - 1].bottom = y + gap;
+
+        if (row->def.kind == ROW_TOGGLE) {
+            PlaceControl(row->hControl, row->rect.left, row->rect.top, row->rect.right - row->rect.left, rowHeight);
+            continue;
+        }
+
+        int fieldWidth = ScaleDPI(row->def.kind == ROW_NUMBER ? SETTINGS_NUMBER_WIDTH : SETTINGS_THEME_WIDTH);
+        RECT* field = &row->fieldRect;
+        field->right = row->rect.right - padding;
+        field->left = field->right - fieldWidth;
+        field->top = row->rect.top + (rowHeight - fieldHeight) / 2;
+        field->bottom = field->top + fieldHeight;
+
+        int labelLeft = row->rect.left + padding;
+        PlaceControl(row->hLabel, labelLeft, row->rect.top, field->left - padding - labelLeft, rowHeight);
+
+        int inset = ScaleDPI(3);
+        if (row->def.kind == ROW_NUMBER) {
+            int spinnerWidth = ScaleDPI(22);
+            PlaceControl(row->hControl, field->left + ScaleDPI(8), field->top + (fieldHeight - g_settings.titleHeight) / 2,
+                         ScaleDPI(SETTINGS_EDIT_WIDTH), g_settings.titleHeight);
+            PlaceControl(row->hSpinner, field->right - inset - spinnerWidth, field->top + inset,
+                         spinnerWidth, fieldHeight - 2 * inset);
+        } else {
+            int optionCount = UI_THEME_MAX + 1;
+            int available = fieldWidth - 2 * inset;
+            for (int option = 0; option < optionCount; option++) {
+                int start = available * option / optionCount;
+                int end = available * (option + 1) / optionCount;
+                PlaceControl(row->hOptions[option], field->left + inset + start, field->top + inset,
+                             end - start, fieldHeight - 2 * inset);
+            }
+        }
+    }
+
+    g_settings.contentHeight = y + gap + margin;
+}
+
+// Sizes the window to its content, scrolling the rows when they do not fit on the monitor.
+static void LayoutSettingsWindow(HWND hDialog, HMONITOR hMonitor, const POINT* position) {
+    MONITORINFO monitor = {0};
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(hMonitor, &monitor);
+    int workWidth = monitor.rcWork.right - monitor.rcWork.left;
+    int workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+
+    LayoutSettingsRows();
+
+    RECT frame = {0};
+    AdjustWindowRectExForDpi(&frame, (DWORD)GetWindowLongW(hDialog, GWL_STYLE), FALSE,
+                             (DWORD)GetWindowLongW(hDialog, GWL_EXSTYLE), g_settingsDpi);
+    int frameWidth = frame.right - frame.left;
+    int frameHeight = frame.bottom - frame.top;
+
+    int footerHeight = ScaleDPI(SETTINGS_FOOTER_HEIGHT);
+    int maxPanelHeight = workHeight - frameHeight - footerHeight - 2 * ScaleDPI(8);
+    int panelHeight = min(g_settings.contentHeight, max(maxPanelHeight, ScaleDPI(120)));
+    int width = ScaleDPI(SETTINGS_WIDTH);
+    if (panelHeight < g_settings.contentHeight) {
+        width += GetSystemMetricsForDpi(SM_CXVSCROLL, g_settingsDpi);
+    }
+
+    int windowWidth = width + frameWidth;
+    int windowHeight = panelHeight + footerHeight + frameHeight;
+    int x = position ? position->x : monitor.rcWork.left + (workWidth - windowWidth) / 2;
+    int y = position ? position->y : monitor.rcWork.top + (workHeight - windowHeight) / 2;
+    SetWindowPos(hDialog, NULL, x, y, windowWidth, windowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    PlaceControl(g_settings.hPanel, 0, 0, width, panelHeight);
+    SCROLLINFO info = {0};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMax = g_settings.contentHeight - 1;
+    info.nPage = (UINT)panelHeight;
+    SetScrollInfo(g_settings.hPanel, SB_VERT, &info, TRUE);
+
+    int margin = ScaleDPI(SETTINGS_MARGIN);
+    int buttonWidth = ScaleDPI(96);
+    int buttonHeight = ScaleDPI(32);
+    int buttonY = panelHeight + (footerHeight - buttonHeight) / 2;
+    int closeX = width - margin - buttonWidth;
+    PlaceControl(g_settings.hConfig, margin, buttonY, ScaleDPI(132), buttonHeight);
+    PlaceControl(g_settings.hApply, closeX - ScaleDPI(8) - buttonWidth, buttonY, buttonWidth, buttonHeight);
+    PlaceControl(g_settings.hClose, closeX, buttonY, buttonWidth, buttonHeight);
+}
+
+static void DeleteSettingsBrushes(void) {
+    if (g_settings.hWindowBrush) DeleteObject(g_settings.hWindowBrush);
+    if (g_settings.hFieldBrush) DeleteObject(g_settings.hFieldBrush);
+    g_settings.hWindowBrush = NULL;
+    g_settings.hFieldBrush = NULL;
+}
+
+static void RefreshSettingsTheme(HWND hDialog) {
+    int theme = g_app.config.uiTheme;
+    UiLoadPalette(theme, &g_settings.palette);
+
+    DeleteSettingsBrushes();
+    g_settings.hWindowBrush = CreateSolidBrush(g_settings.palette.window);
+    g_settings.hFieldBrush = CreateSolidBrush(g_settings.palette.field);
+
+    UiApplyTitleBarTheme(hDialog, theme, &g_settings.palette);
+    SetWindowTheme(g_settings.hPanel, UiIsDarkTheme(theme) ? L"DarkMode_Explorer" : NULL, NULL);  // Scroll bar
+    RedrawWindow(hDialog, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+static void PaintSettingsFooter(HWND hDialog) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hDialog, &ps);
+    RECT panel;
+    RECT rect;
+    GetClientRect(g_settings.hPanel, &panel);
+    GetClientRect(hDialog, &rect);
+    FillRect(hdc, &rect, g_settings.hWindowBrush);
+
+    rect.top = panel.bottom;
+    rect.bottom = rect.top + max(1, ScaleDPI(1));
+    SetDCBrushColor(hdc, g_settings.palette.divider);
+    FillRect(hdc, &rect, (HBRUSH)GetStockObject(DC_BRUSH));
+    EndPaint(hDialog, &ps);
+}
+
+static LRESULT CALLBACK SettingsDialogProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+            PaintSettingsFooter(hWnd);
+            return 0;
+
+        case WM_CTLCOLORBTN:
+            return (LRESULT)g_settings.hWindowBrush;
+
+        case WM_NOTIFY:
+            if (((const NMHDR*)lParam)->code == NM_CUSTOMDRAW) {
+                return HandleSettingsButtonDraw((const NMCUSTOMDRAW*)lParam);
+            }
+            break;
+
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case IDOK:  // Enter
                 case IDC_APPLY_BTN:
-                    ApplySettings(hWnd);
+                    if (IsWindowEnabled(g_settings.hApply)) ApplySettings(hWnd);
                     break;
                 case IDC_CONFIG_BTN:
                     LogMessage("Settings: Opening config file location");
                     OpenConfigFileLocation();
                     break;
+                case IDCANCEL:  // Escape
                 case IDC_CLOSE_BTN:
-                    LogMessage("Settings: Dialog closed via 'Close' button");
+                    LogMessage("Settings: Dialog closed");
                     DestroyWindow(hWnd);
-                    g_hSettingsDialog = NULL;
                     break;
             }
             return 0;
+
+        case WM_MOUSEWHEEL:
+            return SendMessageW(g_settings.hPanel, message, wParam, lParam);
+
+        // DefWindowProc does not restore focus to a child control when the window is reactivated
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                HWND hFocus = GetFocus();
+                if (hFocus && IsChild(hWnd, hFocus)) g_settings.hLastFocus = hFocus;
+                return 0;
+            }
+            break;
+        case WM_SETFOCUS:
+            if (g_settings.hLastFocus) SetFocus(g_settings.hLastFocus);
+            return 0;
+
+        case WM_DPICHANGED:
+        {
+            const RECT* suggested = (const RECT*)lParam;
+            POINT position = { suggested->left, suggested->top };
+            g_settingsDpi = HIWORD(wParam);
+            CreateSettingsFonts();
+            LayoutSettingsWindow(hWnd, MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST), &position);
+            RedrawWindow(hWnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            return 0;
         }
-        case WM_CLOSE:
-            LogMessage("Settings: Dialog closed via WM_CLOSE");
-            DestroyWindow(hWnd);
+
+        case WM_SYSCOLORCHANGE:
+        case WM_SETTINGCHANGE:
+            RefreshSettingsTheme(hWnd);  // Picks up contrast theme changes
+            break;
+
+        case WM_DESTROY:
             g_hSettingsDialog = NULL;
             return 0;
-        case WM_DESTROY:
-            if (g_hTooltipControl) {
-                DestroyWindow(g_hTooltipControl);
-                g_hTooltipControl = NULL;
-            }
 
-            if (g_hSettingsFont) {
-                DeleteObject(g_hSettingsFont);
-                g_hSettingsFont = NULL;
-            }
-            return 0;
+        case WM_NCDESTROY:
+            // Children are gone by now, so nothing still uses these resources
+            DeleteSettingsFonts();
+            DeleteSettingsBrushes();
+            BufferedPaintUnInit();
+            break;
     }
-    return DefWindowProc(hWnd, message, wParam, lParam);
+    return DefWindowProcW(hWnd, message, wParam, lParam);
 }
 
-void AddTooltip(HWND hParent, HWND hControl, const char* text) {
-    if (!g_hTooltipControl || !hControl || !text) return;
+static void RegisterSettingsClasses(void) {
+    static int registered = 0;
+    if (registered) return;
+    registered = 1;
 
-    TOOLINFOA ti = {0};
-    ti.cbSize = sizeof(TOOLINFOA);
-    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-    ti.hwnd = hParent;
-    ti.uId = (UINT_PTR)hControl;
-    ti.hinst = GetModuleHandle(NULL);
-    ti.lpszText = (LPSTR)text;
+    WNDCLASSW wc = {0};
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
 
-    SendMessageA(g_hTooltipControl, TTM_ADDTOOLA, 0, (LPARAM)&ti);
+    wc.lpfnWndProc = SettingsDialogProc;
+    wc.hIcon = g_hIconActive;
+    wc.lpszClassName = SETTINGS_DIALOG_CLASS;
+    RegisterClassW(&wc);
+
+    wc.lpfnWndProc = SettingsPanelProc;
+    wc.hIcon = NULL;
+    wc.lpszClassName = SETTINGS_PANEL_CLASS;
+    RegisterClassW(&wc);
+
+    INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS };
+    InitCommonControlsEx(&controls);
 }
 
 void ShowSettingsDialog() {
@@ -1966,295 +2724,61 @@ void ShowSettingsDialog() {
         return;
     }
 
-    // Get DPI before creating the window (use primary monitor DPI)
-    HDC hdc = GetDC(NULL);
-    g_settingsDpi = GetDeviceCaps(hdc, LOGPIXELSX);
-    ReleaseDC(NULL, hdc);
-    if (g_settingsDpi == 0) g_settingsDpi = 96;
+    // Only this window is per-monitor DPI aware. The rest of the app stays system DPI aware so monitor
+    // and screen saver coordinates keep their existing meaning.
+    DPI_AWARENESS_CONTEXT oldContext = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Create DPI-scaled font
-    NONCLIENTMETRICSA ncm = {0};
-    ncm.cbSize = sizeof(NONCLIENTMETRICSA);
-    SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSA), &ncm, 0);
-    // Scale the font height for DPI
-    ncm.lfMessageFont.lfHeight = MulDiv(ncm.lfMessageFont.lfHeight, g_settingsDpi, 96);
-    g_hSettingsFont = CreateFontIndirectA(&ncm.lfMessageFont);
+    RegisterSettingsClasses();
+    memset(&g_settings, 0, sizeof(g_settings));
+    BufferedPaintInit();
 
-    WNDCLASSA wc = {0};
-    wc.lpfnWndProc = DefWindowProc;
-    wc.hInstance = GetModuleHandle(NULL);
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.hIcon = g_hIconActive;
-    wc.lpszClassName = "OLED Aegis Settings Dialog";
-    RegisterClassA(&wc);
+    // Open on the monitor the user is working on. Creating the window there gives it that monitor's DPI.
+    POINT cursor;
+    GetCursorPos(&cursor);
+    HMONITOR hMonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO monitor = {0};
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(hMonitor, &monitor);
 
-    HMODULE hMod = GetModuleHandle(NULL);
-    g_hSettingsDialog = CreateWindowExA(0, "OLED Aegis Settings Dialog", "OLED Aegis Settings",
-                                      WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                                      CW_USEDEFAULT, CW_USEDEFAULT,
-                                      ScaleDPI(410), ScaleDPI(430),
-                                      NULL, NULL, hMod, NULL);
+    HWND hDialog = CreateWindowExW(WS_EX_CONTROLPARENT, SETTINGS_DIALOG_CLASS, L"OLED Aegis Settings",
+                                   WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                                   monitor.rcWork.left, monitor.rcWork.top, 0, 0,
+                                   NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (hDialog) {
+        g_hSettingsDialog = hDialog;
+        g_settingsDpi = GetDpiForWindow(hDialog);
 
-    if (g_hSettingsDialog) {
-        SetWindowLongPtr(g_hSettingsDialog, GWLP_WNDPROC, (LONG_PTR)SettingsDialogProc);
+        CreateSettingsControls(hDialog);
+        CreateSettingsFonts();
+        RefreshSettingsTheme(hDialog);
+        LayoutSettingsWindow(hDialog, hMonitor, NULL);
+        WriteSettingsControls();
 
-        g_hTooltipControl = CreateWindowExA(0, TOOLTIPS_CLASSA, NULL,
-                                           WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-                                           CW_USEDEFAULT, CW_USEDEFAULT,
-                                           CW_USEDEFAULT, CW_USEDEFAULT,
-                                           g_hSettingsDialog, NULL, GetModuleHandle(NULL), NULL);
-
-        // Update DPI now that we have a window
-        g_settingsDpi = GetDpiForWindowCompat(g_hSettingsDialog);
-
-        INITCOMMONCONTROLSEX icex;
-        icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
-        icex.dwICC = ICC_UPDOWN_CLASS;
-        InitCommonControlsEx(&icex);
-
-        // Layout constants (base values at 96 DPI)
-        int margin = ScaleDPI(20);
-        int rowHeight = ScaleDPI(25);
-        int controlHeight = ScaleDPI(20);
-        int labelWidth = ScaleDPI(180);
-        int editWidth = ScaleDPI(100);
-        int checkboxWidth = ScaleDPI(340);
-        int buttonWidth = ScaleDPI(100);
-        int configBtnWidth = ScaleDPI(130);
-        int buttonHeight = ScaleDPI(30);
-        int buttonSpacing = ScaleDPI(10);
-
-        int y = margin;
-
-        HWND hTimeoutLabel = CreateWindowA("STATIC", "Idle Timeout (seconds):",
-                     WS_CHILD | WS_VISIBLE,
-                     margin, y, labelWidth, controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
-        HWND hTimeoutEdit = CreateWindowExA(0, "EDIT", "",
-                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER,
-                     margin + labelWidth, y, editWidth, controlHeight,
-                     g_hSettingsDialog, (HMENU)IDC_TIMEOUT_EDIT, hMod, NULL);
-        HWND hTimeoutUpDown = CreateWindowExA(0, UPDOWN_CLASS, "",
-                     WS_CHILD | WS_VISIBLE | UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
-                     0, 0, 0, 0, g_hSettingsDialog, NULL, hMod, hTimeoutEdit);
-        SendMessage(hTimeoutUpDown, UDM_SETRANGE, 0, MAKELPARAM(MAX_IDLE_TIMEOUT_SEC, MIN_IDLE_TIMEOUT_SEC));
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hIntervalLabel = CreateWindowA("STATIC", "Check Interval (ms):",
-                     WS_CHILD | WS_VISIBLE,
-                     margin, y, labelWidth, controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
-        HWND hIntervalEdit = CreateWindowExA(0, "EDIT", "",
-                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER,
-                     margin + labelWidth, y, editWidth, controlHeight,
-                     g_hSettingsDialog, (HMENU)IDC_INTERVAL_EDIT, hMod, NULL);
-        HWND hIntervalUpDown = CreateWindowExA(0, UPDOWN_CLASS, "",
-                     WS_CHILD | WS_VISIBLE | UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
-                     0, 0, 0, 0, g_hSettingsDialog, NULL, hMod, hIntervalEdit);
-        SendMessage(hIntervalUpDown, UDM_SETRANGE, 0, MAKELPARAM(MAX_CHECK_INTERVAL_MS, MIN_CHECK_INTERVAL_MS));
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hPixelShiftLabel = CreateWindowA("STATIC", "Pixel Shift Compensation (px):",
-                     WS_CHILD | WS_VISIBLE,
-                     margin, y, labelWidth, controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
-        HWND hPixelShiftEdit = CreateWindowExA(0, "EDIT", "",
-                     WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER,
-                     margin + labelWidth, y, editWidth, controlHeight,
-                     g_hSettingsDialog, (HMENU)IDC_PIXELSHIFT_EDIT, hMod, NULL);
-        HWND hPixelShiftUpDown = CreateWindowExA(0, UPDOWN_CLASS, "",
-                     WS_CHILD | WS_VISIBLE | UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
-                     0, 0, 0, 0, g_hSettingsDialog, NULL, hMod, hPixelShiftEdit);
-        SendMessage(hPixelShiftUpDown, UDM_SETRANGE, 0, MAKELPARAM(MAX_PIXEL_SHIFT_COMPENSATION, MIN_PIXEL_SHIFT_COMPENSATION));
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hThemeLabel = CreateWindowA("STATIC", "Settings Theme:",
-                     WS_CHILD | WS_VISIBLE,
-                     margin, y, labelWidth, controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
-        HWND hThemeCombo = CreateWindowA("COMBOBOX", "",
-                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                     margin + labelWidth, y, ScaleDPI(130), ScaleDPI(110),
-                     g_hSettingsDialog, (HMENU)IDC_THEME_COMBO, hMod, NULL);
-        SendMessageA(hThemeCombo, CB_ADDSTRING, 0, (LPARAM)"Light");
-        SendMessageA(hThemeCombo, CB_ADDSTRING, 0, (LPARAM)"Dark");
-        SendMessageA(hThemeCombo, CB_ADDSTRING, 0, (LPARAM)"OLED");
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hVideoCheck = CreateWindowA("BUTTON", "Prevent Screen Saver During Media Playback",
-                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_MEDIA_CHECK, hMod, NULL);
-        y += rowHeight;
-
-        HWND hTwitchCheck = CreateWindowA("BUTTON", "Allow Screen Saver During Twitch Playback",
-                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_TWITCH_MEDIA_CHECK, hMod, NULL);
-        y += rowHeight;
-
-        HWND hDebugCheck = CreateWindowA("BUTTON", "Debug Mode",
-                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_DEBUG_CHECK, hMod, NULL);
-        y += rowHeight;
-
-        HWND hStartupCheck = CreateWindowA("BUTTON", "Run at Startup",
-                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_STARTUP_CHECK, hMod, NULL);
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hPerMonitorCheck = CreateWindowA("BUTTON", "Per-Monitor Input Detection",
-                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_PERMONITOR_CHECK, hMod, NULL);
-        y += rowHeight + ScaleDPI(5);
-
-        HWND hMonitorsLabel = CreateWindowA("STATIC", "Monitors:",
-                     WS_CHILD | WS_VISIBLE,
-                     margin, y, ScaleDPI(100), controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
-        y += rowHeight;
-
-        for (int i = 0; i < g_monitorCount; i++) {
-            HWND hMonitorCheck = CreateWindowA("BUTTON", g_monitors[i].displayName,
-                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                         margin, y, checkboxWidth, controlHeight,
-                         g_hSettingsDialog, (HMENU)(INT_PTR)(IDC_MONITOR_BASE + i),
-                         hMod, NULL);
-            if (g_hSettingsFont) SendMessageA(hMonitorCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            y += rowHeight;
-        }
-
-        y += margin;
-        int btnX = margin;
-        HWND hApplyBtn = CreateWindowA("BUTTON", "Apply",
-                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                     btnX, y, buttonWidth, buttonHeight, g_hSettingsDialog, (HMENU)IDC_APPLY_BTN, hMod, NULL);
-        btnX += buttonWidth + buttonSpacing;
-
-        HWND hConfigBtn = CreateWindowA("BUTTON", "Open Config File",
-                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                     btnX, y, configBtnWidth, buttonHeight, g_hSettingsDialog, (HMENU)IDC_CONFIG_BTN, hMod, NULL);
-        btnX += configBtnWidth + buttonSpacing;
-
-        HWND hCloseBtn = CreateWindowA("BUTTON", "Close",
-                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                     btnX, y, buttonWidth, buttonHeight, g_hSettingsDialog, (HMENU)IDC_CLOSE_BTN, hMod, NULL);
-
-        // Calculate dialog size based on content
-        int dialogWidth = margin + checkboxWidth + margin + ScaleDPI(20);  // Add extra for window borders
-        int dialogHeight = y + buttonHeight + margin + ScaleDPI(40);  // Add extra for title bar and new control
-        SetWindowPos(g_hSettingsDialog, NULL, 0, 0, dialogWidth, dialogHeight,
-                     SWP_NOMOVE | SWP_NOZORDER);
-
-        // Center on primary monitor
-        int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-        int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(g_hSettingsDialog, NULL,
-                     (screenWidth - dialogWidth) / 2, (screenHeight - dialogHeight) / 2,
-                     0, 0, SWP_NOSIZE | SWP_NOZORDER);
-
-        // Apply font to all controls
-        if (g_hSettingsFont) {
-            SendMessageA(hTimeoutLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hTimeoutEdit, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hTimeoutUpDown, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hIntervalLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hIntervalEdit, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hIntervalUpDown, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hVideoCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hTwitchCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hDebugCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hStartupCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hPerMonitorCheck, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hPixelShiftLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hPixelShiftEdit, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hPixelShiftUpDown, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hThemeLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hThemeCombo, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hMonitorsLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hApplyBtn, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hConfigBtn, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-            SendMessageA(hCloseBtn, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
-        }
-
-        // Add tooltips
-        AddTooltip(g_hSettingsDialog, hTimeoutEdit,
-                   "Idle timeout in seconds before the screen saver activates.");
-        AddTooltip(g_hSettingsDialog, hIntervalEdit,
-                   "How often to poll for user activity. (250-10000ms).");
-        AddTooltip(g_hSettingsDialog, hVideoCheck,
-                   "Prevent screen saver activation on monitors with visible media playback.");
-        AddTooltip(g_hSettingsDialog, hTwitchCheck,
-                   "Allow the screen saver to activate over Twitch browser playback, useful for Twitch Drops when you are away.");
-        AddTooltip(g_hSettingsDialog, hDebugCheck,
-                   "Enable debug logging to %APPDATA%\\OLED_Aegis\\oled_aegis_debug.log");
-        AddTooltip(g_hSettingsDialog, hStartupCheck,
-                   "Automatically start OLED Aegis when you log into Windows.");
-        AddTooltip(g_hSettingsDialog, hPerMonitorCheck,
-                   "Track input separately for each monitor. Allows screen saver to activate on unused monitors while you continue using others.");
-        AddTooltip(g_hSettingsDialog, hPixelShiftEdit,
-                   "Expand the screen saver window beyond the monitor bounds by this many pixels on each side. "
-                   "Use 4-8 on QD-OLED panels (e.g. Alienware) to prevent hardware pixel shift from exposing the desktop edge. (0 = disabled)");
-        AddTooltip(g_hSettingsDialog, hThemeCombo,
-                   "Choose the settings window theme. OLED uses pure black surfaces.");
-
-        // Set initial values
-        char buffer[32];
-        sprintf_s(buffer, 32, "%d", g_app.config.idleTimeout);
-        SetDlgItemTextA(g_hSettingsDialog, IDC_TIMEOUT_EDIT, buffer);
-
-        sprintf_s(buffer, 32, "%d", g_app.config.checkInterval);
-        SetDlgItemTextA(g_hSettingsDialog, IDC_INTERVAL_EDIT, buffer);
-
-        CheckDlgButton(g_hSettingsDialog, IDC_MEDIA_CHECK, g_app.config.mediaDetectionEnabled ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g_hSettingsDialog, IDC_TWITCH_MEDIA_CHECK, g_app.config.allowScreenSaverDuringTwitchMedia ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g_hSettingsDialog, IDC_DEBUG_CHECK, g_app.config.debugMode ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g_hSettingsDialog, IDC_STARTUP_CHECK, g_app.config.startupEnabled ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g_hSettingsDialog, IDC_PERMONITOR_CHECK, g_app.config.perMonitorInputDetection ? BST_CHECKED : BST_UNCHECKED);
-
-        sprintf_s(buffer, 32, "%d", g_app.config.pixelShiftCompensation);
-        SetDlgItemTextA(g_hSettingsDialog, IDC_PIXELSHIFT_EDIT, buffer);
-
-        SendMessageA(hThemeCombo, CB_SETCURSEL, (WPARAM)g_app.config.uiTheme, 0);
-
-        for (int i = 0; i < g_monitorCount; i++) {
-            CheckDlgButton(g_hSettingsDialog, IDC_MONITOR_BASE + i, g_app.config.monitorsEnabled[i] ? BST_CHECKED : BST_UNCHECKED);
-        }
-
-        RefreshSettingsDialogTheme(g_hSettingsDialog);
-        ShowWindow(g_hSettingsDialog, SW_SHOW);
-        UpdateWindow(g_hSettingsDialog);
+        g_settings.hLastFocus = g_settings.rows[0].hControl;
+        ShowWindow(hDialog, SW_SHOW);
+        SetForegroundWindow(hDialog);
+    } else {
+        LogMessage("Failed to create settings window: %lu", GetLastError());
+        BufferedPaintUnInit();
     }
+
+    if (oldContext) SetThreadDpiAwarenessContext(oldContext);
+}
+
+// Gives the settings window standard dialog keyboard handling (Tab, arrows, Enter, Escape).
+int ProcessSettingsMessage(MSG* msg) {
+    if (!g_hSettingsDialog || !IsDialogMessageW(g_hSettingsDialog, msg)) return 0;
+
+    if (g_hSettingsDialog && msg->message == WM_KEYDOWN) ScrollFocusedSettingIntoView();
+    return 1;
 }
 
 void ApplySettings(HWND hWnd) {
-    char buffer[32];
-    GetDlgItemTextA(hWnd, IDC_TIMEOUT_EDIT, buffer, 32);
-    int oldTimeout = g_app.config.idleTimeout;
-    g_app.config.idleTimeout = atoi(buffer);
-
-    GetDlgItemTextA(hWnd, IDC_INTERVAL_EDIT, buffer, 32);
-    int oldInterval = g_app.config.checkInterval;
-    g_app.config.checkInterval = atoi(buffer);
-
-    int oldMedia = g_app.config.mediaDetectionEnabled;
-    int oldTwitchMedia = g_app.config.allowScreenSaverDuringTwitchMedia;
-    int oldDebug = g_app.config.debugMode;
-    int oldStartup = g_app.config.startupEnabled;
-    int oldPerMonitor = g_app.config.perMonitorInputDetection;
-    int oldUiTheme = g_app.config.uiTheme;
-
-    g_app.config.mediaDetectionEnabled = IsDlgButtonChecked(hWnd, IDC_MEDIA_CHECK) == BST_CHECKED;
-    g_app.config.allowScreenSaverDuringTwitchMedia = IsDlgButtonChecked(hWnd, IDC_TWITCH_MEDIA_CHECK) == BST_CHECKED;
-    g_app.config.debugMode = IsDlgButtonChecked(hWnd, IDC_DEBUG_CHECK) == BST_CHECKED;
-    g_app.config.startupEnabled = IsDlgButtonChecked(hWnd, IDC_STARTUP_CHECK) == BST_CHECKED;
-    g_app.config.perMonitorInputDetection = IsDlgButtonChecked(hWnd, IDC_PERMONITOR_CHECK) == BST_CHECKED;
-    LRESULT selectedTheme = SendDlgItemMessageA(hWnd, IDC_THEME_COMBO, CB_GETCURSEL, 0, 0);
-    if (selectedTheme != CB_ERR) {
-        g_app.config.uiTheme = (int)selectedTheme;
-    }
-
-    GetDlgItemTextA(hWnd, IDC_PIXELSHIFT_EDIT, buffer, 32);
-    g_app.config.pixelShiftCompensation = atoi(buffer);
-    ClampConfigValues();
+    Config old = g_app.config;
+    ReadSettingsControls(&g_app.config);
 
     for (int i = 0; i < g_monitorCount; i++) {
-        int wasEnabled = g_app.config.monitorsEnabled[i];
-        g_app.config.monitorsEnabled[i] = IsDlgButtonChecked(hWnd, IDC_MONITOR_BASE + i) == BST_CHECKED;
+        int wasEnabled = old.monitorsEnabled[i];
         g_monitorStates[i].enabled = g_app.config.monitorsEnabled[i];
 
         if (!g_app.config.monitorsEnabled[i] && g_monitorStates[i].screenSaverActive) {
@@ -2274,7 +2798,7 @@ void ApplySettings(HWND hWnd) {
         EnsureCursorVisible("no active monitors after settings");
     }
 
-    if (!oldPerMonitor && g_app.config.perMonitorInputDetection) {
+    if (!old.perMonitorInputDetection && g_app.config.perMonitorInputDetection) {
         time_t now = time(NULL);
         for (int i = 0; i < g_monitorCount; i++) {
             g_monitorStates[i].lastInputTime = now;
@@ -2285,37 +2809,80 @@ void ApplySettings(HWND hWnd) {
     SaveConfig();
     UpdateStartupRegistry();
 
-    LogMessage("Settings applied: timeout %ds->%ds, interval %dms->%dms, media %d->%d, twitchMediaBypass %d->%d, debug %d->%d, startup %d->%d, perMonitor %d->%d, pixelShift %dpx, uiTheme %s->%s",
-             oldTimeout, g_app.config.idleTimeout,
-             oldInterval, g_app.config.checkInterval,
-             oldMedia, g_app.config.mediaDetectionEnabled,
-             oldTwitchMedia, g_app.config.allowScreenSaverDuringTwitchMedia,
-             oldDebug, g_app.config.debugMode,
-             oldStartup, g_app.config.startupEnabled,
-             oldPerMonitor, g_app.config.perMonitorInputDetection,
+    LogMessage("Settings applied: timeout %ds->%ds, interval %dms->%dms, media %d->%d, twitchMediaBypass %d->%d, debug %d->%d, startup %d->%d, perMonitor %d->%d, turnOffDisplays %d->%d, pixelShift %dpx, uiTheme %s->%s",
+             old.idleTimeout, g_app.config.idleTimeout,
+             old.checkInterval, g_app.config.checkInterval,
+             old.mediaDetectionEnabled, g_app.config.mediaDetectionEnabled,
+             old.allowScreenSaverDuringTwitchMedia, g_app.config.allowScreenSaverDuringTwitchMedia,
+             old.debugMode, g_app.config.debugMode,
+             old.startupEnabled, g_app.config.startupEnabled,
+             old.perMonitorInputDetection, g_app.config.perMonitorInputDetection,
+             old.turnOffDisplaysWhenIdle, g_app.config.turnOffDisplaysWhenIdle,
              g_app.config.pixelShiftCompensation,
-             GetUiThemeName(oldUiTheme), GetUiThemeName(g_app.config.uiTheme));
+             GetUiThemeName(old.uiTheme), GetUiThemeName(g_app.config.uiTheme));
 
-    if (oldUiTheme != g_app.config.uiTheme) {
-        RefreshSettingsDialogTheme(hWnd);
+    if (old.uiTheme != g_app.config.uiTheme) {
+        UiApplyMenuTheme(g_app.config.uiTheme);
+        RefreshSettingsTheme(hWnd);
     }
 
-    if (oldInterval != g_app.config.checkInterval) {
+    if (old.checkInterval != g_app.config.checkInterval) {
         KillTimer(g_app.hWnd, TIMER_IDLE_CHECK);
         SetTimer(g_app.hWnd, TIMER_IDLE_CHECK, g_app.config.checkInterval, NULL);
         LogMessage("Timer recreated with new interval: %dms", g_app.config.checkInterval);
     }
 
-    sprintf_s(buffer, 32, "%d", g_app.config.checkInterval);
-    SetDlgItemTextA(hWnd, IDC_INTERVAL_EDIT, buffer);
+    WriteSettingsControls();
+}
 
-    sprintf_s(buffer, 32, "%d", g_app.config.idleTimeout);
-    SetDlgItemTextA(hWnd, IDC_TIMEOUT_EDIT, buffer);
+static void AppendTrayMenuItem(HMENU hMenu, UINT commandId, const WCHAR* text, HBITMAP hIcon) {
+    MENUITEMINFOW item = {0};
+    item.cbSize = sizeof(item);
+    item.fMask = MIIM_ID | MIIM_STRING | (hIcon ? MIIM_BITMAP : 0);
+    item.wID = commandId;
+    item.dwTypeData = (LPWSTR)text;
+    item.hbmpItem = hIcon;
+    InsertMenuItemW(hMenu, GetMenuItemCount(hMenu), TRUE, &item);
+}
 
-    sprintf_s(buffer, 32, "%d", g_app.config.pixelShiftCompensation);
-    SetDlgItemTextA(hWnd, IDC_PIXELSHIFT_EDIT, buffer);
+void ShowTrayMenu(HWND hWnd) {
+    POINT pt;
+    GetCursorPos(&pt);
+    g_app.trayMenuActive = 1;
+    EnsureCursorVisible("tray menu opened");
 
-    SendDlgItemMessageA(hWnd, IDC_THEME_COMBO, CB_SETCURSEL, (WPARAM)g_app.config.uiTheme, 0);
+    UiApplyMenuTheme(g_app.config.uiTheme);
+
+    // Contrast themes recolor menu text on selection, which a fixed-color icon cannot follow
+    HBITMAP icons[3] = {0};
+    if (!UiIsHighContrast()) {
+        const WCHAR glyphs[3] = { UI_GLYPH_POWER, UI_GLYPH_SETTINGS, UI_GLYPH_CLOSE };
+        UiPalette palette;
+        UiLoadPalette(g_app.config.uiTheme, &palette);
+        for (int i = 0; i < ARRAYSIZE(icons); i++) {
+            icons[i] = UiCreateGlyphBitmap(glyphs[i], GetSystemMetrics(SM_CXSMICON), palette.text);
+        }
+    }
+
+    HMENU hMenu = CreatePopupMenu();
+    AppendTrayMenuItem(hMenu, IDM_DISPLAY_OFF, L"&Turn off displays", icons[0]);
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendTrayMenuItem(hMenu, IDM_SETTINGS, L"&Settings", icons[1]);
+    AppendTrayMenuItem(hMenu, IDM_EXIT, L"E&xit", icons[2]);
+
+    // The owner must be in the foreground, and receive a message afterwards, for the menu to
+    // close when the user clicks elsewhere (see the TrackPopupMenu documentation)
+    SetForegroundWindow(hWnd);
+    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
+    PostMessageW(hWnd, WM_NULL, 0, 0);
+
+    DestroyMenu(hMenu);
+    for (int i = 0; i < ARRAYSIZE(icons); i++) {
+        if (icons[i]) DeleteObject(icons[i]);
+    }
+
+    g_app.trayMenuActive = 0;
+    EnsureCursorVisible("tray menu closed");
 }
 
 void UpdateTrayIcon(int active) {
@@ -2370,6 +2937,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_app.config.debugMode = 0;
             g_app.config.perMonitorInputDetection = 0;
             g_app.config.pixelShiftCompensation = 0;
+            g_app.config.turnOffDisplaysWhenIdle = 0;
             g_app.config.uiTheme = UI_THEME_LIGHT;
             for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
                 g_app.config.monitorsEnabled[i] = 1;
@@ -2435,6 +3003,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     break;
                 }
 
+                // In this mode idle never starts the screen saver. The code below still runs to
+                // dismiss one that was started manually.
+                if (g_app.config.turnOffDisplaysWhenIdle && TurnOffDisplaysIfIdle()) {
+                    break;
+                }
+
                 // Skip all processing if no monitors have screen saver enabled
                 if (!IsAnyMonitorEnabled()) {
                     break;
@@ -2494,7 +3068,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                         int monitorHasMedia = mediaOnMonitor[i];
 
                         if (!monitorHasMedia && idleSeconds >= g_app.config.idleTimeout) {
-                            if (!g_monitorStates[i].screenSaverActive) {
+                            if (!g_monitorStates[i].screenSaverActive && !g_app.config.turnOffDisplaysWhenIdle) {
                                 LogMessage("Timer: Activating screen saver on monitor %d (idle: %ds)", i, idleSeconds);
                                 ShowScreenSaverOnMonitor(i, 0);
                             }
@@ -2541,7 +3115,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                                     LogMessage("Timer: Deactivating screen saver on monitor %d (media detected)", i);
                                     HideScreenSaverOnMonitor(i);
                                 }
-                            } else if (!g_monitorStates[i].screenSaverActive) {
+                            } else if (!g_monitorStates[i].screenSaverActive && !g_app.config.turnOffDisplaysWhenIdle) {
                                 LogMessage("Timer: Activating screen saver on monitor %d (idle: %lums)", i, idleTime);
                                 ShowScreenSaverOnMonitor(i, 0);
                                 activatedCount++;
@@ -2602,7 +3176,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 if (IsEqualGUID(&setting->PowerSetting, &GUID_SESSION_DISPLAY_STATUS) &&
                     setting->DataLength >= sizeof(DWORD)) {
                     DWORD displayState = *(DWORD*)setting->Data;
-                    g_app.displaysOff = (displayState == PowerMonitorOff);
+                    int displaysOff = (displayState == PowerMonitorOff);
+                    if (g_app.displaysOff && !displaysOff) g_app.displayIdleStart = GetTickCount();
+                    g_app.displaysOff = displaysOff;
                     LogMessage("Display power state changed: %lu (0=off, 1=on, 2=dimmed)", displayState);
                 }
             }
@@ -2644,7 +3220,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (g_hSettingsDialog) {
                 LogMessage("Refreshing settings dialog for new monitor configuration");
                 DestroyWindow(g_hSettingsDialog);
-                g_hSettingsDialog = NULL;
                 ShowSettingsDialog();
             }
 
@@ -2654,23 +3229,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP) {
                 LogMessage("User: Right-clicked tray icon - opening context menu");
-                POINT pt;
-                GetCursorPos(&pt);
-                SetForegroundWindow(hWnd);
-                g_app.trayMenuActive = 1;
-                EnsureCursorVisible("tray menu opened");
-
-                HMENU hMenu = CreatePopupMenu();
-                AppendMenuA(hMenu, MF_STRING, IDM_DISPLAY_OFF, "Turn Off Displays");
-                AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
-                AppendMenuA(hMenu, MF_STRING, IDM_SETTINGS, "Settings...");
-                AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
-                AppendMenuA(hMenu, MF_STRING, IDM_EXIT, "Exit");
-
-                TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
-                DestroyMenu(hMenu);
-                g_app.trayMenuActive = 0;
-                EnsureCursorVisible("tray menu closed");
+                ShowTrayMenu(hWnd);
             } else if (lParam == WM_LBUTTONUP) {
                 if (g_hSettingsDialog) {
                     EnsureCursorVisible("tray icon clicked");
@@ -2697,7 +3256,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
                 case IDM_DISPLAY_OFF:
-                    LogMessage("User: Selected 'Turn Off Displays' from tray menu");
+                    LogMessage("User: Selected 'Turn off displays' from tray menu");
                     SetTimer(hWnd, TIMER_DISPLAY_OFF, DISPLAY_OFF_DELAY_MS, NULL);
                     break;
                 case IDM_SETTINGS:
@@ -2735,7 +3294,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             if (g_hSettingsDialog) {
                 DestroyWindow(g_hSettingsDialog);
-                g_hSettingsDialog = NULL;
             }
 
             if (g_logFile) {
@@ -2747,8 +3305,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 DeleteObject(g_blackBrush);
                 g_blackBrush = NULL;
             }
-
-            DeleteSettingsThemeBrushes();
 
             // Note: Icons loaded via LoadIcon from resources don't need DestroyIcon
             g_hIconActive = NULL;
@@ -2782,6 +3338,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0)) {
+        if (ProcessSettingsMessage(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
