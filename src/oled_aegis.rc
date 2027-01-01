@@ -1,11 +1,15 @@
 // OLED Aegis Resource File
 // Icons embedded in executable
 
+#include <winuser.h>
 #include <winver.h>
 #include "version.h"
 
 #define IDI_ICON_ACTIVE   101
 #define IDI_ICON_INACTIVE 102
+
+// Embedded so the exe works on its own, without an oled_aegis.exe.manifest file next to it
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "oled_aegis.manifest"
 
 IDI_ICON_ACTIVE   ICON "..\\images\\oled_aegis_active.ico"
 IDI_ICON_INACTIVE ICON "..\\images\\oled_aegis_inactive.ico"

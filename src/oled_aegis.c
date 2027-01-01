@@ -21,10 +21,6 @@
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "dwmapi.lib")
 
-// Load version 6 of the common controls: modern control behavior and NM_CUSTOMDRAW for buttons.
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' " \
-    "version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-
 const IID IID_IMMDeviceEnumerator = {
     0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}
 };

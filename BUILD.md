@@ -89,7 +89,8 @@ xwin --accept-license splat --output ~/.xwin
 If you prefer to compile manually from a Developer Command Prompt:
 
 ```batch
-cl.exe src\oled_aegis.c src\ui.c /Fe:oled_aegis.exe /O2 /MD /link user32.lib shell32.lib ole32.lib uuid.lib gdi32.lib advapi32.lib comctl32.lib powrprof.lib psapi.lib dwmapi.lib
+rc.exe /fo oled_aegis.res src\oled_aegis.rc
+cl.exe src\oled_aegis.c src\ui.c /Fe:oled_aegis.exe /O2 /MD /D "INITGUID" /link /MANIFEST:NO oled_aegis.res user32.lib shell32.lib ole32.lib uuid.lib gdi32.lib advapi32.lib comctl32.lib powrprof.lib psapi.lib dwmapi.lib
 ```
 
 ## Build Options
@@ -119,7 +120,7 @@ The PowerShell build script includes:
 * **uuid.lib** - GUID definitions for COM interfaces
 * **gdi32.lib** - Graphics Device Interface (for creating solid black brushes)
 * **advapi32.lib** - Advanced Windows APIs (for registry functions)
-* **comctl32.lib** - Common Controls library (settings window controls; version 6 is requested by a manifest directive in `oled_aegis.c`)
+* **comctl32.lib** - Common Controls library (settings window controls; version 6 is requested by the embedded `src/oled_aegis.manifest`)
 * **uxtheme.lib** - Buffered painting and control theming (linked by a `#pragma` in `ui.c`)
 * **powrprof.lib** - Power Profile library (for media detection)
 * **psapi.lib** - Process Status API library (for mapping windows to media-capable apps)
