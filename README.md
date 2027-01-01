@@ -2,7 +2,7 @@
 
 A Windows screen saver app tailored for OLED monitors.
 
-Current version: `1.2.2`
+Current version: `1.3.0`
 
 ## What's Different In This Fork
 
